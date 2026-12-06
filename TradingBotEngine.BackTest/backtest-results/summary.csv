@@ -1,0 +1,4 @@
+Symbol,Timeframe,Setting,Mode,Trades,WinRate,AvgWin,AvgLoss,ProfitFactor,ReturnPct,MaxDrawdownPct
+BTCUSDT,1h,signal,both,64,64.1,80.91,111.64,1.29,7.5,4.4
+BNBUSDT,1h,signal,both,72,59.7,88.02,110.91,1.18,5.7,4.5
+SOLUSDT,1h,signal,both,31,54.8,98.92,107.12,1.12,1.8,4.2
