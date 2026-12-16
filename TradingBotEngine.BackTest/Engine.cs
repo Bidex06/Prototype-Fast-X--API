@@ -24,6 +24,7 @@ public class TradeRecord
     public double ExitPrice { get; set; }
     public double PnL { get; set; }
     public string ExitReason { get; set; } = "";
+    public string Module { get; set; } = "";
 }
 
 public static class Engine

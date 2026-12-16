@@ -63,7 +63,8 @@ namespace TradingBotEngine.Services
             var persisted = await _context.BrokerConnections
                 .FirstOrDefaultAsync(b =>
                     b.UserId == userId &&
-                    b.BrokerName == brokerName);
+                    b.BrokerName == brokerName &&
+                    b.IsFutures == connection.IsFutures);
 
             if (persisted == null)
             {
@@ -80,6 +81,7 @@ namespace TradingBotEngine.Services
 
             persisted.ApiKey = _protector.Protect(apiKey);
             persisted.ApiSecret = _protector.Protect(apiSecret);
+            persisted.IsFutures = connection.IsFutures;
             persisted.IsActive = true;
             persisted.IsConnected = false;
             persisted.IsTestnet = true;
@@ -214,6 +216,7 @@ namespace TradingBotEngine.Services
                     IsConnected = b.IsConnected,
                     IsTestnet = b.IsTestnet,
                     IsLiveTradingEnabled = b.IsLiveTradingEnabled,
+                    IsFutures = b.IsFutures,
                     LastConnectedAt = b.LastConnectedAt,
                     LastDisconnectedAt = b.LastDisconnectedAt
                 })
@@ -236,6 +239,7 @@ namespace TradingBotEngine.Services
                     IsTestnet = b.IsTestnet,
                     IsLiveTradingEnabled =
                         b.IsLiveTradingEnabled,
+                    IsFutures = b.IsFutures,
                     LastConnectedAt =
                         b.LastConnectedAt,
                     LastDisconnectedAt =
@@ -515,6 +519,68 @@ namespace TradingBotEngine.Services
             }
 
             return 0;
+        }
+
+        public sealed record PortfolioBalanceSnapshot(
+            decimal SpotUsdt,
+            decimal SpotUsdc,
+            decimal SpotTotalUsd,
+            decimal FuturesUsdt,
+            decimal TotalUsd,
+            int? SpotConnectionId,
+            int? FuturesConnectionId);
+
+        public async Task<PortfolioBalanceSnapshot> GetPortfolioBalanceAsync(
+            int userId,
+            int? preferredConnectionId = null)
+        {
+            var connections = await _context.BrokerConnections
+                .AsNoTracking()
+                .Where(b => b.UserId == userId && b.IsActive && b.IsConnected)
+                .OrderByDescending(b => b.LastConnectedAt ?? DateTime.MinValue)
+                .ThenByDescending(b => b.Id)
+                .ToListAsync();
+
+            var fallback = connections.FirstOrDefault();
+            var spotConn = connections.FirstOrDefault(b => !b.IsFutures) ?? fallback;
+            var futuresConn = connections.FirstOrDefault(b => b.IsFutures) ?? fallback;
+
+            if (preferredConnectionId.HasValue)
+            {
+                var pref = connections.FirstOrDefault(b => b.Id == preferredConnectionId.Value);
+                if (pref != null)
+                {
+                    if (pref.IsFutures) futuresConn = pref;
+                    else spotConn = pref;
+                }
+            }
+
+            decimal spotUsdt = 0m;
+            decimal spotUsdc = 0m;
+            decimal futuresUsdt = 0m;
+
+            if (spotConn != null)
+            {
+                spotUsdt = await GetBalanceAsync(userId, "USDT", false, spotConn.Id);
+                spotUsdc = await GetBalanceAsync(userId, "USDC", false, spotConn.Id);
+            }
+
+            if (futuresConn != null)
+            {
+                futuresUsdt = await GetBalanceAsync(userId, "USDT", true, futuresConn.Id);
+            }
+
+            var spotTotalUsd = spotUsdt + spotUsdc;
+            var totalUsd = spotTotalUsd + futuresUsdt;
+
+            return new PortfolioBalanceSnapshot(
+                spotUsdt,
+                spotUsdc,
+                spotTotalUsd,
+                futuresUsdt,
+                totalUsd,
+                spotConn?.Id,
+                futuresConn?.Id);
         }
 
         public async Task<BrokerOrderResult> PlaceOrderAsync(
@@ -4128,6 +4194,8 @@ namespace TradingBotEngine.Services
 
         public bool IsLiveTradingEnabled { get; set; }
 
+  public bool IsFutures { get; set; }   
+
         public DateTime? LastConnectedAt { get; set; }
 
         public DateTime? LastDisconnectedAt { get; set; }
@@ -4161,4 +4229,4 @@ namespace TradingBotEngine.Services
                 Error = error
             };
     }
-}    
+}      

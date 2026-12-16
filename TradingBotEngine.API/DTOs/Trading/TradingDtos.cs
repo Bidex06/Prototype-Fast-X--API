@@ -7,7 +7,13 @@ public sealed class BalanceResponseDto
     public decimal Balance { get; set; }
     public string Currency { get; set; } = "USDT";
     public bool UseFutures { get; set; }
-}
+
+    public decimal SpotUsdt { get; set; }
+    public decimal SpotUsdc { get; set; }
+    public decimal SpotTotalUsd { get; set; }
+    public decimal FuturesUsdt { get; set; }
+    public decimal TotalUsd { get; set; }
+}    
 
 public sealed class SignalResponseDto
 {

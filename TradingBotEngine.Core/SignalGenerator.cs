@@ -13,12 +13,8 @@ namespace TradingBotEngine.Core
             string htf1Bias = "Neutral",
             string htf2Bias = "Neutral")
         {
-            if (candles == null || candles.Count < 2)
-                throw new ArgumentException("Not enough candles provided.", nameof(candles));
-
-            // Detect Timeframe
-            var timeDiff = candles[^1].Timestamp - candles[^2].Timestamp;
-            bool isLowerTimeframe = timeDiff.TotalMinutes <= 30;
+            if (candles == null || candles.Count == 0)
+                throw new ArgumentException("No candles provided.", nameof(candles));
 
             var currentPrice = (decimal)candles[^1].Close;
             var signal = new TradingSignal
@@ -34,73 +30,54 @@ namespace TradingBotEngine.Core
             };
 
             TryGetDecimal(indicators, "RSI", out var rsi);
-            TryGetDecimal(indicators, "MA50", out var ma50);
             TryGetDecimal(indicators, "MA200", out var ma200);
-            TryGetDecimal(indicators, "Support", out var support);
-            TryGetDecimal(indicators, "Resistance", out var resistance);
+            TryGetDecimal(indicators, "ATR", out var atr);
+            TryGetDecimal(indicators, "BBUpper", out var bbUpper);
+            TryGetDecimal(indicators, "BBLower", out var bbLower);
+            TryGetDecimal(indicators, "BBMiddle", out var bbMiddle);
 
-            TryGetBool(indicators, "BullishRejection", out var bullishRejection);
-            TryGetBool(indicators, "BearishRejection", out var bearishRejection);
-            TryGetBool(indicators, "IsUptrend", out var isUptrend);
-            TryGetBool(indicators, "IsDowntrend", out var isDowntrend);
-
-            signal.Trend = isUptrend ? "Uptrend" : isDowntrend ? "Downtrend" : "Ranging";
             signal.Rsi = rsi;
-            signal.Support = support;
-            signal.Resistance = resistance;
+            signal.Support = bbLower;
+            signal.Resistance = bbUpper;
+            signal.Trend = currentPrice > ma200 ? "Uptrend" : "Downtrend";
 
-            if (isLowerTimeframe)
+            // Calculate dynamic stops based on market volatility
+            var stopDistance = atr * 1.5m;
+            if (stopDistance == 0) stopDistance = currentPrice * 0.02m; // fallback
+
+            // ==========================================
+            // BUY LOGIC (Works in Uptrends & Sideways)
+            // ==========================================
+            // 1. Price is above the 200 MA (Macro Trend is UP)
+            // 2. Price dips to the Lower Bollinger Band
+            // 3. RSI is Oversold (< 40)
+            if (currentPrice > ma200 && currentPrice <= bbLower * 1.005m && rsi < 40)
             {
-                // ==========================================
-                // 15m SCALPER MODE (For Action Junkies)
-                // ==========================================
-                if (rsi > 55 && currentPrice > ma50 && isUptrend && bullishRejection)
-                {
-                    signal.Action = "BUY";
-                    signal.StopLoss = currentPrice * 0.99m; 
-                    signal.TakeProfit = currentPrice * 1.02m;
-                    signal.Confidence = 75;
-                    signal.Reason = $"15m SCALP BUY: Momentum breakout.";
-                }
-                else if (rsi < 45 && currentPrice < ma50 && isDowntrend && bearishRejection)
-                {
-                    signal.Action = "SELL";
-                    signal.StopLoss = currentPrice * 1.01m; 
-                    signal.TakeProfit = currentPrice * 0.98m;
-                    signal.Confidence = 75;
-                    signal.Reason = $"15m SCALP SELL: Momentum breakdown.";
-                }
+                signal.Action = "BUY";
+                signal.StopLoss = currentPrice - stopDistance;
+                signal.TakeProfit = bbMiddle > currentPrice ? bbMiddle : currentPrice + (stopDistance * 2); 
+                signal.Confidence = 85;
+                signal.Reason = $"HYBRID BUY: Macro Uptrend, Price at Lower Bollinger Band, RSI({rsi:F1}) Oversold.";
+            }
+            // ==========================================
+            // SELL LOGIC (Works in Downtrends & Sideways)
+            // ==========================================
+            // 1. Price is below the 200 MA (Macro Trend is DOWN)
+            // 2. Price rallies to the Upper Bollinger Band
+            // 3. RSI is Overbought (> 60)
+            else if (currentPrice < ma200 && currentPrice >= bbUpper * 0.995m && rsi > 60)
+            {
+                signal.Action = "SELL";
+                signal.StopLoss = currentPrice + stopDistance;
+                signal.TakeProfit = bbMiddle < currentPrice ? bbMiddle : currentPrice - (stopDistance * 2);
+                signal.Confidence = 85;
+                signal.Reason = $"HYBRID SELL: Macro Downtrend, Price at Upper Bollinger Band, RSI({rsi:F1}) Overbought.";
             }
             else
             {
-                // ==========================================
-                // 1h SWING MODE (Mean Reversion - Proven Winner)
-                // ==========================================
-                if (rsi < 40 && currentPrice <= support * 1.01m && bullishRejection && htf1Bias != "Downtrend")
-                {
-                    signal.Action = "BUY";
-                    signal.StopLoss = support * 0.99m; 
-                    var target = ma50 > currentPrice ? ma50 : resistance;
-                    signal.TakeProfit = target > currentPrice ? target : currentPrice * 1.03m; 
-                    signal.Confidence = 80;
-                    signal.Reason = $"1h SWING BUY: RSI Oversold, near Support, Bullish Rejection.";
-                }
-                else if (rsi > 60 && currentPrice >= resistance * 0.99m && bearishRejection && htf1Bias != "Uptrend")
-                {
-                    signal.Action = "SELL";
-                    signal.StopLoss = resistance * 1.01m;
-                    var target = ma50 < currentPrice ? ma50 : support;
-                    signal.TakeProfit = target < currentPrice ? target : currentPrice * 0.97m;
-                    signal.Confidence = 80;
-                    signal.Reason = $"1h SWING SELL: RSI Overbought, near Resistance, Bearish Rejection.";
-                }
-            }
-
-            if (signal.Action == "HOLD")
-            {
-                signal.Reason = isLowerTimeframe 
-                    ? $"15m SCALP HOLD: RSI({rsi:F1}), No momentum breakout." 
-                    : $"1h SWING HOLD: RSI({rsi:F1}), waiting for extremes (RSI < 40 or > 60).";
+                signal.Action = "HOLD";
+                signal.Confidence = 50;
+                signal.Reason = $"HOLD: Price not at Bollinger Bands or RSI not extreme. RSI: {rsi:F1}.";
             }
 
             return Task.FromResult(signal);
@@ -114,14 +91,5 @@ namespace TradingBotEngine.Core
                 try { value = Convert.ToDecimal(obj, CultureInfo.InvariantCulture); } catch { }
             }
         }
-
-        private static void TryGetBool(Dictionary<string, object> dict, string key, out bool value)
-        {
-            value = false;
-            if (dict.TryGetValue(key, out var obj) && obj != null)
-            {
-                try { value = Convert.ToBoolean(obj, CultureInfo.InvariantCulture); } catch { }
-            }
-        }
     }
-}  
+}       

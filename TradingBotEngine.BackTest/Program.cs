@@ -1,4 +1,6 @@
+using TradingBotEngine.Core;
 using TradingBotEngine.Backtest;
+using TradingBotEngine.Core.Models;
 
 var options = Cli.Parse(args);
 
@@ -17,6 +19,12 @@ var allTrades = new List<(string Symbol, string Tf, string Setting, string Mode,
 
 var simulationStartDate = DateTime.UtcNow.AddDays(-options.Days);
 
+if (options.Settings.Any(x => x.Equals("portfolio", StringComparison.OrdinalIgnoreCase)))
+{
+    await PortfolioRunner.RunAsync(options, simulationStartDate);
+    return;
+}
+
 foreach (var symbol in options.Symbols)
 {
     foreach (var tf in options.Timeframes)
@@ -25,8 +33,23 @@ foreach (var symbol in options.Symbols)
         // Add 30 days to allow for the 200-candle warmup requirement
         var candles = await Data.GetCandlesAsync(symbol, tf, options.Days + 30, options.Synthetic, options.CacheDir);
         
-        var candles15m = tf == "15m" ? candles : await Data.GetCandlesAsync(symbol, "15m", options.Days + 30, options.Synthetic, options.CacheDir);
-        var candles1h = tf == "1h" ? candles : await Data.GetCandlesAsync(symbol, "1h", options.Days + 30, options.Synthetic, options.CacheDir);
+        bool needsClassicSignals = options.Settings.Any(s => !IsRegimeSetting(s) && !s.Equals("topdown", StringComparison.OrdinalIgnoreCase));
+        bool needsTopDown = options.Settings.Any(s => s.Equals("topdown", StringComparison.OrdinalIgnoreCase));
+        var candles15m = new List<Candle>();
+        var candles1h = new List<Candle>();
+        var topDownSignals = new Dictionary<int, BacktestSignal>();
+        if (needsTopDown)
+        {
+            var htf1h = tf == "1h" ? candles : await Data.GetCandlesAsync(symbol, "1h", options.Days + 30, options.Synthetic, options.CacheDir);
+            var htf4h = tf == "4h" ? candles : await Data.GetCandlesAsync(symbol, "4h", options.Days + 30, options.Synthetic, options.CacheDir);
+            topDownSignals = TopDownSignals.Generate(symbol, candles, htf1h, htf4h);
+            Console.WriteLine($"Top-down signals for {symbol} {tf}: {topDownSignals.Count}");
+        }
+        if (needsClassicSignals)
+        {
+            candles15m = tf == "15m" ? candles : await Data.GetCandlesAsync(symbol, "15m", options.Days + 30, options.Synthetic, options.CacheDir);
+            candles1h = tf == "1h" ? candles : await Data.GetCandlesAsync(symbol, "1h", options.Days + 30, options.Synthetic, options.CacheDir);
+        }
 
         if (candles.Count < 200)
         {
@@ -35,7 +58,9 @@ foreach (var symbol in options.Symbols)
         }
 
         Console.WriteLine($"Generating signals for {symbol} {tf} ({candles.Count} candles)...");
-        var signals = Signals.Generate(symbol, candles, candles15m, candles1h);
+        var signals = needsClassicSignals
+            ? Signals.Generate(symbol, candles, candles15m, candles1h)
+            : new Dictionary<int, BacktestSignal>();
 
         foreach (var setting in options.Settings)
         {
@@ -45,7 +70,13 @@ foreach (var symbol in options.Symbols)
                 double slippage = options.Slippage / 100.0;
                 double risk = options.Risk / 100.0;
 
-                var res = Engine.Run(candles, signals, setting, mode, risk, fee, slippage, simulationStartDate);
+                BacktestResult res;
+                if (IsRegimeSetting(setting))
+                    res = RegimeEngine.Run(symbol, candles, mode, risk, fee, slippage, simulationStartDate, RegimeConfigFor(setting));
+                else if (setting.Equals("topdown", StringComparison.OrdinalIgnoreCase))
+                    res = Engine.Run(candles, topDownSignals, "signal", mode, risk, fee, slippage, simulationStartDate);
+                else
+                    res = Engine.Run(candles, signals, setting, mode, risk, fee, slippage, simulationStartDate);
                 summaryResults.Add((symbol, tf, setting, mode, res));
                 
                 foreach (var t in res.TradeList)
@@ -112,9 +143,26 @@ using (var sw = new StreamWriter(Path.Combine(options.OutDir, "summary.csv")))
 
 using (var sw = new StreamWriter(Path.Combine(options.OutDir, "trades.csv")))
 {
-    sw.WriteLine("Symbol,Timeframe,Setting,Mode,EntryTime,ExitTime,Direction,EntryPrice,ExitPrice,PnL,ExitReason");
+    sw.WriteLine("Symbol,Timeframe,Setting,Mode,EntryTime,ExitTime,Direction,EntryPrice,ExitPrice,PnL,ExitReason,Module");
     foreach (var t in allTrades)
-        sw.WriteLine($"{t.Symbol},{t.Tf},{t.Setting},{t.Mode},{t.Trade.EntryTime:O},{t.Trade.ExitTime:O},{t.Trade.Direction},{t.Trade.EntryPrice:F4},{t.Trade.ExitPrice:F4},{t.Trade.PnL:F2},{t.Trade.ExitReason}");
+        sw.WriteLine($"{t.Symbol},{t.Tf},{t.Setting},{t.Mode},{t.Trade.EntryTime:O},{t.Trade.ExitTime:O},{t.Trade.Direction},{t.Trade.EntryPrice:F4},{t.Trade.ExitPrice:F4},{t.Trade.PnL:F2},{t.Trade.ExitReason},{t.Trade.Module}");
 }
 
 Console.WriteLine("Done."); 
+
+// "regime"        = trend breakout only (the version that tested best)
+// "regime-gated"  = read the market type first, only take trend trades when the market is Trending (in its direction)
+// "regime-switch" = read the market type first: Trending -> trend breakout, Ranging -> mean reversion, Unclear -> no trade
+static bool IsRegimeSetting(string setting) =>
+    setting.Equals("regime", StringComparison.OrdinalIgnoreCase) ||
+    setting.Equals("regime-gated", StringComparison.OrdinalIgnoreCase) ||
+    setting.Equals("regime-switch", StringComparison.OrdinalIgnoreCase);
+
+static RegimeConfig RegimeConfigFor(string setting)
+{
+    if (setting.Equals("regime-gated", StringComparison.OrdinalIgnoreCase))
+        return new RegimeConfig { GateTrendByRegime = true, EnableMeanReversion = false };
+    if (setting.Equals("regime-switch", StringComparison.OrdinalIgnoreCase))
+        return new RegimeConfig { GateTrendByRegime = true, EnableMeanReversion = true };
+    return new RegimeConfig();
+}

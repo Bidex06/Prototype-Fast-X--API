@@ -25,6 +25,15 @@ namespace TradingBotEngine.Core
 
             // 1. Core Indicators
             indicators["RSI"] = quotes.GetRsi(14).Last().Rsi ?? 50;
+            // Regime Detection & Volatility
+indicators["ADX"] = quotes.GetAdx(14).Last().Adx ?? 0;
+indicators["ATR"] = quotes.GetAtr(14).Last().Atr ?? 0;
+
+// Bollinger Bands (for Sideways mode)
+var bb = quotes.GetBollingerBands(20, 2).Last();
+indicators["BBUpper"] = bb.UpperBand ?? 0;
+indicators["BBLower"] = bb.LowerBand ?? 0;
+indicators["BBMiddle"] = bb.Sma ?? 0;    
             indicators["MA50"] = quotes.GetSma(50).Last().Sma ?? 0;
             indicators["MA200"] = quotes.GetSma(200).Last().Sma ?? 0;
             indicators["EMA50"] = quotes.GetEma(50).Last().Ema ?? 0;

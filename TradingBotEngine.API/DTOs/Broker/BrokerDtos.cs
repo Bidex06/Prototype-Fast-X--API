@@ -46,6 +46,8 @@ public sealed class BrokerConnectionResponseDto
 
     public bool IsLiveTradingEnabled { get; set; }
 
+     public bool IsFutures { get; set; }   
+
     public DateTime? LastConnectedAt { get; set; }
 
     public DateTime? LastDisconnectedAt { get; set; }

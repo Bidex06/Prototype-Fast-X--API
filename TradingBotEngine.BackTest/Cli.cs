@@ -16,6 +16,8 @@ public class CliOptions
     public string OutDir { get; set; } = "backtest-results";
     public string CacheDir { get; set; } = "backtest-data";
     public bool Synthetic { get; set; } = false;
+    public int MaxOpen { get; set; } = 5;
+    public double MaxTotalRisk { get; set; } = 5.0;
 }
 
 public static class Cli
@@ -46,8 +48,10 @@ public static class Cli
                 case "--out": options.OutDir = GetValue(); break;
                 case "--cache": options.CacheDir = GetValue(); break;
                 case "--synthetic": options.Synthetic = true; break;
+                case "--maxopen": options.MaxOpen = int.Parse(GetValue(), CultureInfo.InvariantCulture); break;
+                case "--maxrisk": options.MaxTotalRisk = double.Parse(GetValue(), CultureInfo.InvariantCulture); break;
                 case "--help":
-                    Console.WriteLine("Options: --symbols --timeframes --settings --modes --days --risk --fee --slippage --out --cache --synthetic");
+                    Console.WriteLine("Options: --symbols --timeframes --settings --modes --days --risk --fee --slippage --out --cache --synthetic --maxopen --maxrisk");
                     Environment.Exit(0);
                     break;
             }

@@ -37,46 +37,50 @@ public sealed class TradingController : ControllerBase
         _signalGenerator = signalGenerator;
     }
 
-    [HttpGet("balance")]
-    public async Task<IActionResult> GetBalance(
-        [FromQuery] string currency = "USDT",
-        [FromQuery] bool useFutures = false,
-        [FromQuery] int? connectionId = null)
+[HttpGet("balance")]
+public async Task<IActionResult> GetBalance(
+    [FromQuery] string currency = "USDT",
+    [FromQuery] bool useFutures = false,
+    [FromQuery] int? connectionId = null)
+{
+    if (!TryGetUserId(out var userId))
+        return Unauthorized(new { message = "Invalid user identity." });
+
+    currency = currency.Trim().ToUpperInvariant();
+
+    if (currency.Length is < 2 or > 10)
+        return BadRequest(new { message = "Currency is invalid." });
+
+    var connected = connectionId.HasValue
+        ? (await _brokerService.GetConnectionStatusAsync(userId, connectionId.Value))?.IsConnected == true
+        : await _brokerService.IsConnectedAsync(userId);
+
+    if (!connected)
     {
-        if (!TryGetUserId(out var userId))
-            return Unauthorized(new { message = "Invalid user identity." });
-
-        currency = currency.Trim().ToUpperInvariant();
-
-        if (currency.Length is < 2 or > 10)
-            return BadRequest(new { message = "Currency is invalid." });
-
-        var connected = connectionId.HasValue
-            ? (await _brokerService.GetConnectionStatusAsync(userId, connectionId.Value))?.IsConnected == true
-            : await _brokerService.IsConnectedAsync(userId);
-
-        if (!connected)
-        {
-            return Conflict(new
-            {
-                message = "No active broker connection is available."
-            });
-        }
-
-        var balance = await _brokerService.GetBalanceAsync(
-            userId,
-            currency,
-            useFutures,
-            connectionId);
-
-        return Ok(new BalanceResponseDto
-        {
-            Balance = balance,
-            Currency = currency,
-            UseFutures = useFutures
-        });
+        return Conflict(new { message = "No active broker connection is available." });
     }
 
+    var balance = await _brokerService.GetBalanceAsync(
+        userId,
+        currency,
+        useFutures,
+        connectionId);
+
+    var portfolio = await _brokerService.GetPortfolioBalanceAsync(userId, connectionId);
+
+    return Ok(new BalanceResponseDto
+    {
+        Balance = balance,
+        Currency = currency,
+        UseFutures = useFutures,
+
+        SpotUsdt = portfolio.SpotUsdt,
+        SpotUsdc = portfolio.SpotUsdc,
+        SpotTotalUsd = portfolio.SpotTotalUsd,
+        FuturesUsdt = portfolio.FuturesUsdt,
+        TotalUsd = portfolio.TotalUsd
+    });
+}
     [HttpGet("signal")]
     public async Task<IActionResult> GetSignal(
         [FromQuery] string? symbol = null)

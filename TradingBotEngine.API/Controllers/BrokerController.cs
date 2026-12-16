@@ -42,6 +42,7 @@ public class BrokerController : ControllerBase
                 IsTestnet = connection.IsTestnet,
                 IsLiveTradingEnabled =
                     connection.IsLiveTradingEnabled,
+                     IsFutures = connection.IsFutures, 
                 LastConnectedAt =
                     connection.LastConnectedAt,
                 LastDisconnectedAt =
