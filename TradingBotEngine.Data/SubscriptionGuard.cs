@@ -9,8 +9,9 @@ namespace TradingBotEngine.Data
 
         public static bool HasActiveSubscription(User user)
         {
-            // 1. Admins always have access to test their own platform
-            if (user.Role.Equals("Admin", StringComparison.OrdinalIgnoreCase))
+            // 1. Admins and GroupMembers always have free access
+            if (user.Role.Equals("Admin", StringComparison.OrdinalIgnoreCase) ||
+                user.Role.Equals("GroupMember", StringComparison.OrdinalIgnoreCase))
                 return true;
 
             // 2. Regular users must have an active, non-expired subscription
@@ -19,4 +20,4 @@ namespace TradingBotEngine.Data
                    user.Subscription.EndDate > DateTime.UtcNow;
         }
     }
-}   
+}  

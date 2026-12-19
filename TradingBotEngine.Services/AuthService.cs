@@ -32,6 +32,24 @@ namespace TradingBotEngine.Services
                    email.Equals(configured.Trim(), StringComparison.OrdinalIgnoreCase);
         }
 
+        // Group members are chosen by configuration (Group:Emails), comma-separated.
+        // Everyone whose email is on this list gets Role = "GroupMember" (free forever).
+        private bool IsGroupMemberEmail(string email)
+        {
+            var configured = _configuration["Group:Emails"];
+            if (string.IsNullOrWhiteSpace(configured))
+                return false;
+
+            return configured
+                .Split(',', StringSplitOptions.RemoveEmptyEntries)
+                .Any(e => e.Trim().Equals(email.Trim(), StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static bool IsPrivilegedRole(string? role) =>
+            !string.IsNullOrWhiteSpace(role) &&
+            (role.Equals("Admin", StringComparison.OrdinalIgnoreCase) ||
+             role.Equals("GroupMember", StringComparison.OrdinalIgnoreCase));
+
         public async Task<AuthResult> RegisterAsync(RegisterRequest request)
         {
             var email = NormalizeEmail(request.Email);
@@ -51,7 +69,13 @@ namespace TradingBotEngine.Services
                 return Failure("Password must be at least 8 characters long.");
 
             var now = DateTime.UtcNow;
-            var trialEnd = now.AddDays(21);
+
+            // Role precedence: Admin > GroupMember > User
+            var role = IsBootstrapAdmin(email)
+                ? "Admin"
+                : IsGroupMemberEmail(email)
+                    ? "GroupMember"
+                    : "User";
 
             var user = new User
             {
@@ -62,7 +86,7 @@ namespace TradingBotEngine.Services
                 IsEmailVerified = false,
                 IsActive = true,
                 IsAutoTradeEnabled = false,
-                Role = IsBootstrapAdmin(email) ? "Admin" : "User"
+                Role = role
             };
 
             var riskSettings = new RiskSetting
@@ -76,25 +100,37 @@ namespace TradingBotEngine.Services
                 UseFixedLotSize = false
             };
 
-            var subscription = new Subscription
+            Subscription? subscription = null;
+
+            // Group members are permanently free via their Role, so no trial row is created.
+            // Admin (bootstrap) and regular Users still get the 21-day trial, unchanged.
+            if (!role.Equals("GroupMember", StringComparison.OrdinalIgnoreCase))
             {
-                User = user,
-                Plan = "Monthly",
-                StartDate = now,
-                EndDate = trialEnd,
-                IsActive = true,
-                IsTrial = true,
-                TrialEndDate = trialEnd
-            };
+                var trialEnd = now.AddDays(21);
+                subscription = new Subscription
+                {
+                    User = user,
+                    Plan = "Monthly",
+                    StartDate = now,
+                    EndDate = trialEnd,
+                    IsActive = true,
+                    IsTrial = true,
+                    TrialEndDate = trialEnd
+                };
+                _context.Subscriptions.Add(subscription);
+            }
 
             _context.Users.Add(user);
             _context.RiskSettings.Add(riskSettings);
-            _context.Subscriptions.Add(subscription);
 
             // The user must be persisted before a token is generated so the JWT contains the real DB id.
             await _context.SaveChangesAsync();
 
-            return await CreateSuccessResultAsync(user, subscription, "Registration successful! Your 21-day free trial has started.");
+            var message = role.Equals("GroupMember", StringComparison.OrdinalIgnoreCase)
+                ? "Registration successful! You have free Group Member access."
+                : "Registration successful! Your 21-day free trial has started.";
+
+            return await CreateSuccessResultAsync(user, subscription, message);
         }
 
         public async Task<AuthResult> LoginAsync(LoginRequest request)
@@ -148,7 +184,11 @@ namespace TradingBotEngine.Services
                 return Failure("Invalid or expired refresh token");
 
             var user = storedToken.User;
-            if (!user.IsActive || !await EnsureSubscriptionStateAsync(user.Subscription))
+
+            // Privileged roles (Admin / GroupMember) do not need an active subscription to refresh.
+            var isPrivileged = IsPrivilegedRole(user.Role);
+
+            if (!user.IsActive || (!isPrivileged && !await EnsureSubscriptionStateAsync(user.Subscription)))
             {
                 await RevokeTokenAsync(storedToken.Id);
                 return Failure("Account is not eligible for a new session");
@@ -219,7 +259,7 @@ namespace TradingBotEngine.Services
                 .ExecuteUpdateAsync(setters => setters.SetProperty(t => t.RevokedAt, DateTime.UtcNow));
         }
 
-        private async Task<AuthResult> CreateSuccessResultAsync(User user, Subscription subscription, string message)
+        private async Task<AuthResult> CreateSuccessResultAsync(User user, Subscription? subscription, string message)
         {
             var tokens = await GenerateTokensAsync(user);
             return new AuthResult
@@ -283,20 +323,30 @@ namespace TradingBotEngine.Services
             return handler.WriteToken(handler.CreateToken(descriptor));
         }
 
-        private static UserResponse CreateUserResponse(User user, Subscription? subscription) => new()
+        private static UserResponse CreateUserResponse(User user, Subscription? subscription)
         {
-            Id = user.Id,
-            Email = user.Email,
-            FirstName = user.FirstName,
-            LastName = user.LastName,
-            SubscriptionEnd = subscription?.EndDate,
-            IsTrial = subscription?.IsTrial ?? false,
-            IsSubscriptionActive = subscription != null && subscription.IsActive && subscription.EndDate > DateTime.UtcNow,
-            IsEmailVerified = user.IsEmailVerified,
-            IsActive = user.IsActive,
-            Role = user.Role,
-            IsAutoTradeEnabled = user.IsAutoTradeEnabled
-        };
+            var isPrivileged = IsPrivilegedRole(user.Role);
+
+            return new UserResponse
+            {
+                Id = user.Id,
+                Email = user.Email,
+                FirstName = user.FirstName,
+                LastName = user.LastName,
+                SubscriptionEnd = isPrivileged
+                    ? DateTime.UtcNow.AddYears(50)
+                    : subscription?.EndDate,
+                IsTrial = isPrivileged
+                    ? false
+                    : (subscription?.IsTrial ?? false),
+                IsSubscriptionActive = isPrivileged ||
+                    (subscription != null && subscription.IsActive && subscription.EndDate > DateTime.UtcNow),
+                IsEmailVerified = user.IsEmailVerified,
+                IsActive = user.IsActive,
+                Role = user.Role,
+                IsAutoTradeEnabled = user.IsAutoTradeEnabled
+            };
+        }
 
         private static AuthResult Failure(string message) => new() { Success = false, Message = message };
 
@@ -312,4 +362,4 @@ namespace TradingBotEngine.Services
             password.Length >= 8 &&
             password.Length <= 128;
     }
-}
+}   

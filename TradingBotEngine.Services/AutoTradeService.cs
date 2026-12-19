@@ -959,9 +959,15 @@ public sealed class AutoTradeService : BackgroundService
         if (!bot.User.IsAutoTradeEnabled) return BotEligibilityResult.Blocked("user-level auto-trading is disabled");
         if (!bot.AutoTradeEnabled) return BotEligibilityResult.Blocked("bot-level auto-trading is disabled");
 
-       var subscription = bot.User.Subscription;
-if (bot.User.Role != "Admin" && (subscription == null || !subscription.IsActive || subscription.EndDate <= DateTime.UtcNow)) 
-    return BotEligibilityResult.Blocked("subscription is inactive or expired");
+        var subscription = bot.User.Subscription;
+
+        var isPrivileged =
+            bot.User.Role.Equals("Admin", StringComparison.OrdinalIgnoreCase) ||
+            bot.User.Role.Equals("GroupMember", StringComparison.OrdinalIgnoreCase);
+
+        if (!isPrivileged &&
+            (subscription == null || !subscription.IsActive || subscription.EndDate <= DateTime.UtcNow))
+            return BotEligibilityResult.Blocked("subscription is inactive or expired");
 
         var riskSetting = bot.User.RiskSetting;
         if (riskSetting == null) return BotEligibilityResult.Blocked("risk settings are not configured");
@@ -999,4 +1005,4 @@ if (bot.User.Role != "Admin" && (subscription == null || !subscription.IsActive 
         public static BotEligibilityResult Allowed(IReadOnlyList<string> symbols) => new(true, string.Empty, symbols);
         public static BotEligibilityResult Blocked(string reason) => new(false, reason, Array.Empty<string>());
     }
-} 
+}     
