@@ -2283,6 +2283,301 @@ namespace TradingBotEngine.Services
             catch { }
         }
 
+        // =====================================================================================================
+        // STEADY strategy: close part of an open FUTURES position at +1R and move the stop of the rest to breakeven.
+        // Works for demo/testnet accounts always, and for live accounts only when TRADING_ALLOW_STEADY_LIVE=true.
+        // Safe to call again: it never sells twice, and a failed stop move is retried on the next call.
+        // =====================================================================================================
+        public async Task<BrokerOrderResult> PartialCloseAndMoveStopAsync(
+            int userId,
+            int tradeId,
+            BrokerConnection connection,
+            decimal fraction,
+            decimal referencePrice)
+        {
+            try
+            {
+                if (!connection.IsTestnet && !TradingBotEngine.Core.SteadyRules.AllowLive)
+                    return BrokerOrderResult.Fail("Steady partial exits are switched off for live accounts. Set TRADING_ALLOW_STEADY_LIVE=true on the server to turn them on.");
+
+                var trade = await _context.Trades.FirstOrDefaultAsync(t => t.Id == tradeId && t.UserId == userId);
+                if (trade == null)
+                    return BrokerOrderResult.Fail("Trade not found.");
+                if (!string.Equals(trade.Status, "Open", StringComparison.OrdinalIgnoreCase))
+                    return BrokerOrderResult.Fail("Trade is not open.");
+                if (!(trade.EntryPrice > 0m) || !(trade.Quantity > 0m))
+                    return BrokerOrderResult.Fail("Trade has no entry price or quantity.");
+
+                var state = TradingBotEngine.Core.SteadyRules.Parse(trade.Notes);
+                if (state.PartialDone && state.StopMoved)
+                    return BrokerOrderResult.SuccessResult(state.PartialOrderId ?? "done", null);
+
+                var isLong = !string.Equals(trade.Direction, "SELL", StringComparison.OrdinalIgnoreCase);
+                var isBinance = string.Equals(connection.BrokerName, "Binance", StringComparison.OrdinalIgnoreCase);
+                var isBybit = string.Equals(connection.BrokerName, "Bybit", StringComparison.OrdinalIgnoreCase);
+                if (!isBinance && !isBybit)
+                    return BrokerOrderResult.Fail("Steady partial exits support Binance and Bybit only.");
+
+                var client = CreateClient(connection);
+                var partialDone = state.PartialDone;
+                var partialQty = state.PartialQty;
+                var partialPnl = state.PartialPnl;
+                var partialOrderId = state.PartialOrderId;
+
+                // ---------------------------------------------------------------- 1) the partial exit
+                if (!partialDone)
+                {
+                    var rules = isBinance
+                        ? await _marketDataService.GetBinanceRulesAsync(trade.Symbol, true, connection.IsTestnet)
+                        : await _marketDataService.GetBybitRulesAsync(trade.Symbol, true, connection.IsTestnet);
+
+                    var step = rules.QuantityStep;
+                    var minQuantity = Math.Max(rules.MinQuantity, step);
+                    var quantityToClose = TradingBotEngine.Core.SteadyRules.RoundDownToStep(trade.Quantity * fraction, step);
+                    var quantityLeft = trade.Quantity - quantityToClose;
+
+                    var tooSmall =
+                        quantityToClose < minQuantity ||
+                        quantityLeft < minQuantity ||
+                        (rules.MinNotional > 0m && quantityToClose * referencePrice < rules.MinNotional);
+
+                    if (tooSmall)
+                    {
+                        // A position this small cannot be split. Skip the partial AND the breakeven move,
+                        // exactly like "no partial exit" in the backtest, and never try again.
+                        trade.Notes = TradingBotEngine.Core.SteadyRules.Write(trade.Notes, new TradingBotEngine.Core.SteadyState
+                        {
+                            PartialDone = true, StopMoved = true, PartialQty = 0m, PartialPnl = 0m, PartialOrderId = "skipped"
+                        });
+                        trade.UpdatedAt = DateTime.UtcNow;
+                        _context.AuditLogs.Add(new AuditLog
+                        {
+                            UserId = userId,
+                            Action = "SteadyPartialSkipped",
+                            Details = $"Trade {trade.Id} ({trade.Symbol}): position too small to split (quantity {trade.Quantity}, step {step}, minimum {minQuantity}). Left unchanged.",
+                            CreatedAt = DateTime.UtcNow
+                        });
+                        await _context.SaveChangesAsync();
+                        return BrokerOrderResult.SuccessResult("skipped", null);
+                    }
+
+                    // Mark it as handled BEFORE sending the order. If the server dies right after the order,
+                    // the worst case is a missed partial, never a second one.
+                    var notesBefore = trade.Notes;
+                    trade.Notes = TradingBotEngine.Core.SteadyRules.Write(trade.Notes, new TradingBotEngine.Core.SteadyState
+                    {
+                        PartialDone = true, StopMoved = false, PartialQty = 0m, PartialPnl = 0m, PartialOrderId = "pending"
+                    });
+                    trade.UpdatedAt = DateTime.UtcNow;
+                    await _context.SaveChangesAsync();
+
+                    string? exitOrderId = null;
+                    string? rejection = null;
+
+                    if (isBinance && client is BinanceRestClient binanceExit)
+                    {
+                        var exit = await binanceExit.UsdFuturesApi.Trading.PlaceOrderAsync(
+                            symbol: trade.Symbol,
+                            side: isLong ? OrderSide.Sell : OrderSide.Buy,
+                            type: FuturesOrderType.Market,
+                            quantity: quantityToClose,
+                            positionSide: PositionSide.Both,
+                            reduceOnly: true);
+
+                        if (!exit.Success || exit.Data == null)
+                            rejection = exit.Error?.ToString() ?? "unknown error";
+                        else
+                            exitOrderId = exit.Data.Id.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    }
+                    else if (isBybit && client is BybitRestClient bybitExit)
+                    {
+                        var exit = await bybitExit.V5Api.Trading.PlaceOrderAsync(
+                            category: Bybit.Net.Enums.Category.Linear,
+                            symbol: trade.Symbol,
+                            side: isLong ? Bybit.Net.Enums.OrderSide.Sell : Bybit.Net.Enums.OrderSide.Buy,
+                            type: Bybit.Net.Enums.NewOrderType.Market,
+                            quantity: quantityToClose,
+                            reduceOnly: true);
+
+                        exitOrderId = exit.Data?.OrderId;
+                        if (!exit.Success || string.IsNullOrWhiteSpace(exitOrderId))
+                            rejection = exit.Error?.ToString() ?? "unknown error";
+                    }
+                    else
+                    {
+                        rejection = "could not create the exchange client";
+                    }
+
+                    if (rejection != null)
+                    {
+                        // Nothing was sold: undo the marker so the next cycle can try again.
+                        trade.Notes = notesBefore;
+                        trade.UpdatedAt = DateTime.UtcNow;
+                        await _context.SaveChangesAsync();
+                        return BrokerOrderResult.Fail($"Partial exit order was rejected: {rejection}");
+                    }
+
+                    var difference = isLong ? referencePrice - trade.EntryPrice : trade.EntryPrice - referencePrice;
+                    partialDone = true;
+                    partialQty = quantityToClose;
+                    partialPnl = difference * quantityToClose; // estimate: gross, at the price seen when the target was reached
+                    partialOrderId = exitOrderId;
+
+                    trade.Notes = TradingBotEngine.Core.SteadyRules.Write(trade.Notes, new TradingBotEngine.Core.SteadyState
+                    {
+                        PartialDone = true, StopMoved = false, PartialQty = partialQty, PartialPnl = partialPnl, PartialOrderId = partialOrderId
+                    });
+                    trade.UpdatedAt = DateTime.UtcNow;
+                    _context.AuditLogs.Add(new AuditLog
+                    {
+                        UserId = userId,
+                        Action = "SteadyPartialExit",
+                        Details = $"Trade {trade.Id} ({trade.Symbol}): closed {partialQty} of {trade.Quantity} at about {referencePrice:0.####} (entry {trade.EntryPrice:0.####}). Estimated profit {partialPnl:0.####} (gross). Order {partialOrderId}.",
+                        CreatedAt = DateTime.UtcNow
+                    });
+                    await _context.SaveChangesAsync();
+                }
+
+                // ---------------------------------------------------------------- 2) move the stop of what is left to breakeven
+                var breakeven = trade.EntryPrice;
+                var stopMoved = false;
+                string? stopError = null;
+
+                if (isBinance && client is BinanceRestClient binanceStop)
+                {
+                    var tick = await TryGetFuturesTickSizeAsync(binanceStop, trade.Symbol);
+                    var breakevenPrice = tick.HasValue ? RoundToStep(breakeven, tick.Value) : breakeven;
+
+                    try { await CreateFuturesAlgoApi(connection).CancelAllOpenAsync(trade.Symbol); } catch { }
+
+                    var stopResult = await CreateFuturesAlgoApi(connection).PlaceCloseAllConditionalAsync(
+                        trade.Symbol, isLong ? "SELL" : "BUY", "STOP_MARKET", breakevenPrice);
+
+                    trade.StopLoss = breakevenPrice;
+                    if (stopResult.Success)
+                    {
+                        trade.StopLossOrderId = stopResult.AlgoId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                        trade.ProtectionStatus = "Protected";
+                        stopMoved = true;
+                    }
+                    else
+                    {
+                        // The old stop was cancelled but the new one failed: clear the id so the existing protection routine places it again.
+                        stopError = stopResult.Error;
+                        trade.StopLossOrderId = null;
+                        trade.ProtectionStatus = "ProtectionPending";
+                    }
+                }
+                else if (isBybit)
+                {
+                    var moveResult = await SetBybitPositionStopAsync(connection, trade.Symbol, breakeven);
+                    if (moveResult.Success)
+                    {
+                        trade.StopLoss = breakeven;
+                        stopMoved = true;
+                    }
+                    else
+                    {
+                        stopError = moveResult.Error; // the original stop stays on the position, so it is still protected
+                    }
+                }
+
+                trade.Notes = TradingBotEngine.Core.SteadyRules.Write(trade.Notes, new TradingBotEngine.Core.SteadyState
+                {
+                    PartialDone = true, StopMoved = stopMoved, PartialQty = partialQty, PartialPnl = partialPnl, PartialOrderId = partialOrderId
+                });
+                trade.Reason = LimitLength(
+                    stopMoved
+                        ? "Steady: part of the position was closed at the target and the stop moved to breakeven."
+                        : $"Steady: part of the position was closed; moving the stop to breakeven is pending ({stopError}).",
+                    480);
+                trade.UpdatedAt = DateTime.UtcNow;
+                _context.AuditLogs.Add(new AuditLog
+                {
+                    UserId = userId,
+                    Action = stopMoved ? "SteadyStopMovedToBreakeven" : "SteadyStopMoveFailed",
+                    Details = stopMoved
+                        ? $"Trade {trade.Id} ({trade.Symbol}): stop moved to breakeven {breakeven:0.####}."
+                        : $"Trade {trade.Id} ({trade.Symbol}): could not move the stop to breakeven yet: {stopError}",
+                    CreatedAt = DateTime.UtcNow
+                });
+                await _context.SaveChangesAsync();
+
+                return stopMoved
+                    ? BrokerOrderResult.SuccessResult(partialOrderId ?? "done", null)
+                    : BrokerOrderResult.Fail($"Part of the position was closed, but the stop was not moved yet: {stopError}");
+            }
+            catch (Exception ex)
+            {
+                return BrokerOrderResult.Fail($"Steady partial exit failed: {ex.Message}");
+            }
+        }
+
+        /// <summary>Bybit: change the stop-loss attached to a futures position (V5 trading-stop). Same signing as the other raw call in this file.</summary>
+        private async Task<BrokerOrderResult> SetBybitPositionStopAsync(
+            BrokerConnection connection,
+            string symbol,
+            decimal stopPrice)
+        {
+            try
+            {
+                var apiKey = _protector.Unprotect(connection.ApiKey ?? string.Empty);
+                var apiSecret = _protector.Unprotect(connection.ApiSecret ?? string.Empty);
+
+                var timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString();
+                const string recvWindow = "20000";
+                var stopString = stopPrice.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+                var bodyJson =
+                    "{" +
+                    "\"category\":\"linear\"," +
+                    $"\"symbol\":\"{symbol}\"," +
+                    $"\"stopLoss\":\"{stopString}\"," +
+                    "\"tpslMode\":\"Full\"," +
+                    "\"slTriggerBy\":\"LastPrice\"," +
+                    "\"positionIdx\":0" +
+                    "}";
+
+                var signaturePayload = timestamp + apiKey + recvWindow + bodyJson;
+                using var hmac = new System.Security.Cryptography.HMACSHA256(System.Text.Encoding.UTF8.GetBytes(apiSecret));
+                var signature = Convert.ToHexString(hmac.ComputeHash(System.Text.Encoding.UTF8.GetBytes(signaturePayload))).ToLowerInvariant();
+
+                var baseUrl = connection.IsTestnet ? "https://api-demo.bybit.com" : "https://api.bybit.com";
+
+                using var httpClient = new System.Net.Http.HttpClient();
+                httpClient.Timeout = TimeSpan.FromSeconds(30);
+
+                var request = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Post, baseUrl + "/v5/position/trading-stop");
+                request.Headers.Add("X-BAPI-API-KEY", apiKey);
+                request.Headers.Add("X-BAPI-TIMESTAMP", timestamp);
+                request.Headers.Add("X-BAPI-SIGN", signature);
+                request.Headers.Add("X-BAPI-RECV-WINDOW", recvWindow);
+                request.Content = new System.Net.Http.StringContent(bodyJson, System.Text.Encoding.UTF8, "application/json");
+
+                var response = await httpClient.SendAsync(request);
+                var responseJson = await response.Content.ReadAsStringAsync();
+
+                using var doc = System.Text.Json.JsonDocument.Parse(responseJson);
+                var root = doc.RootElement;
+                if (!root.TryGetProperty("retCode", out var retCodeElement))
+                    return BrokerOrderResult.Fail($"Bybit response missing retCode: {responseJson}");
+
+                var retCode = retCodeElement.GetInt32();
+                // 34040 = "not modified": the stop already has this value, which is fine.
+                if (retCode != 0 && retCode != 34040)
+                {
+                    var retMsg = root.TryGetProperty("retMsg", out var msgEl) ? msgEl.GetString() ?? "unknown" : "unknown";
+                    return BrokerOrderResult.Fail($"Bybit API error {retCode}: {retMsg}");
+                }
+
+                return BrokerOrderResult.SuccessResult("stop-moved", null);
+            }
+            catch (Exception ex)
+            {
+                return BrokerOrderResult.Fail($"Bybit stop update failed: {ex.Message}");
+            }
+        }
+
         public async Task<BrokerOrderResult> ClosePositionAsync(
             int userId,
             int tradeId,
@@ -2347,7 +2642,7 @@ namespace TradingBotEngine.Services
             trade.StopLossOrderId = null;
             trade.TakeProfitOrderId = null;
 
-            var quantity = trade.Quantity;
+            var quantity = TradingBotEngine.Core.SteadyRules.RemainingQuantity(trade.Quantity, trade.Notes);
 
             if (!useFutures)
             {
@@ -2452,7 +2747,7 @@ namespace TradingBotEngine.Services
 
             var isLong = !string.Equals(trade.Direction, "SELL", StringComparison.OrdinalIgnoreCase);
 
-            var quantity = trade.Quantity;
+            var quantity = TradingBotEngine.Core.SteadyRules.RemainingQuantity(trade.Quantity, trade.Notes);
             if (!useFutures)
             {
                 var freeBase = await GetSpotAssetBalanceAsync(ExtractBaseAsset(trade.Symbol), connection);

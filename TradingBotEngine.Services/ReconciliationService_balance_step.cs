@@ -379,11 +379,15 @@ namespace TradingBotEngine.Services
                     if (!history.Success || history.Data?.List == null)
                         continue;
 
+                    // A Steady partial exit is also a filled closing-side order, but it is NOT the end of the trade.
+                    var steadyPartialOrderId = TradingBotEngine.Core.SteadyRules.Parse(trade.Notes).PartialOrderId;
+
                     var exitOrder = history.Data.List
                         .Where(o =>
                             o.Side == closingSide &&
                             o.QuantityFilled.GetValueOrDefault() > 0m &&
-                            o.UpdateTime >= trade.EntryTime)
+                            o.UpdateTime >= trade.EntryTime &&
+                            o.OrderId != steadyPartialOrderId)
                         .OrderBy(o => o.UpdateTime)
                         .FirstOrDefault();
 
@@ -658,6 +662,15 @@ namespace TradingBotEngine.Services
             var exit = trade.ExitPrice.Value;
             var isLong = !string.Equals(trade.Direction, "SELL", StringComparison.OrdinalIgnoreCase);
             var difference = isLong ? exit - entry : entry - exit;
+
+            // Steady trades: the part closed early is added in, and only what was still open is valued at the exit price.
+            if (TradingBotEngine.Core.SteadyRules.HasPartial(trade.Notes))
+            {
+                var total = TradingBotEngine.Core.SteadyRules.TotalPnl(isLong, entry, exit, trade.Quantity, trade.Notes);
+                trade.ProfitLoss = total;
+                trade.ProfitLossPercentage = total / (entry * trade.Quantity) * 100m;
+                return;
+            }
 
             trade.ProfitLoss = difference * trade.Quantity;
             trade.ProfitLossPercentage = difference / entry * 100m;

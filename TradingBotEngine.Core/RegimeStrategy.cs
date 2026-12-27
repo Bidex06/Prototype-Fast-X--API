@@ -47,6 +47,37 @@ public sealed class RegimeConfig
     public bool EnableTrend { get; set; } = true;
 
     /// <summary>
+    /// "Steady" version. When set (e.g. 1.0) the simulators close PartialFraction of a position once price has moved this many R in its favour
+    /// (1R = the initial stop distance) and then move the stop on the rest to breakeven. Null = off (the normal Hybrid 4H).
+    /// In backtests (20 coins, 4 years) 33% at +1R with a breakeven stop raised the win rate from about 35% to about 49% and cut the profit by about 40%.
+    /// </summary>
+    public double? PartialTakeProfitR { get; set; } = null;
+    public double PartialFraction { get; set; } = 0.33;
+    public bool BreakevenAfterPartial { get; set; } = true;
+
+    /// <summary>
+    /// ON by default. The TREND module only buys when price is above its 200-candle average and only sells when price is below it
+    /// (the squeeze module is not filtered). Taken from the old "Default" strategy's one useful idea.
+    /// In backtests (20 coins, 4 years, 4h) it raised the portfolio profit factor from 1.24 to 1.37 and the return from +138% to +215%
+    /// at the same drawdown, and it helped at every MA period tried (100 to 300).
+    /// </summary>
+    public bool RequireMa200Side { get; set; } = true;
+    public int Ma200Period { get; set; } = 200;
+
+    /// <summary>
+    /// ON by default (this is the "hybrid"). In a sideways market (context chart ADX below RangeAdxMax) the bot waits for a
+    /// quiet "squeeze" (volatility among its lowest SqueezePercentile percent of the last SqueezeLookback candles) and
+    /// trades the first strong break out of the range on above-normal volume.
+    /// In backtests (20 coins, about 4 years, 4h) this was the only sideways idea that made money.
+    /// </summary>
+    public bool EnableSqueezeBreakout { get; set; } = true;
+    public double SqueezePercentile { get; set; } = 20.0;
+    public int SqueezeLookback { get; set; } = 120;
+    public double SqueezeVolumeMultiple { get; set; } = 1.5;
+    public int SqueezeEntryChannel { get; set; } = 20;
+    public double SqueezeStopAtr { get; set; } = 2.0;
+
+    /// <summary>
     /// OFF by default: in backtests (3 coins x 395 days and 8 other coins x 210 days, 1h and 4h, fees and slippage included)
     /// the mean-reversion module lost money every time (profit factor 0.70 to 0.93). Turn it on only if a longer test says otherwise.
     /// </summary>
@@ -81,6 +112,7 @@ public sealed class RegimeSignalGenerator
     public const int WindowSize = 360;
     public const string ModuleTrend = "TREND_BREAKOUT";
     public const string ModuleRange = "MEAN_REVERSION";
+    public const string ModuleSqueeze = "SQUEEZE_BREAKOUT";
 
     private const int AtrPeriod = 14;
     private const int RsiPeriod = 14;
@@ -134,6 +166,8 @@ public sealed class RegimeSignalGenerator
         if (!double.IsFinite(atr) || atr <= 0)
             return Hold(sym, price, "HOLD: volatility (ATR) not available.", trendLabel, rsi, bbLow, bbUp, info.ContextAdx);
 
+        string? ma200Note = null;
+
         // ---------------------------------------------------------- TREND / BREAKOUT MODULE
         if (_cfg.EnableTrend && (!_cfg.GateTrendByRegime || info.Regime == MarketRegime.Trending))
         {
@@ -153,6 +187,13 @@ public sealed class RegimeSignalGenerator
                 if (info.Direction >= 0) shortBreak = false;
             }
 
+            if (_cfg.RequireMa200Side && s.C.Length > _cfg.Ma200Period)
+            {
+                double ma200 = Mean(s.C, last, _cfg.Ma200Period);
+                if (longBreak && !(price > ma200)) { longBreak = false; ma200Note = $"HOLD: price broke above the {n}-candle high, but it is below the {_cfg.Ma200Period}-candle average (MA200), so the bot does not buy."; }
+                if (shortBreak && !(price < ma200)) { shortBreak = false; ma200Note = $"HOLD: price broke below the {n}-candle low, but it is above the {_cfg.Ma200Period}-candle average (MA200), so the bot does not sell."; }
+            }
+
             if (longBreak)
                 return Build(sym, "BUY", price, price - _cfg.TrendStopAtr * atr, null, ModuleTrend, 70m,
                     $"TREND BUY: closed above {n}-candle high. Context ADX {info.ContextAdx:F1}. Exit on {_cfg.DonchianExit}-candle low or stop.",
@@ -161,6 +202,29 @@ public sealed class RegimeSignalGenerator
             if (shortBreak)
                 return Build(sym, "SELL", price, price + _cfg.TrendStopAtr * atr, null, ModuleTrend, 70m,
                     $"TREND SELL: closed below {n}-candle low. Context ADX {info.ContextAdx:F1}. Exit on {_cfg.DonchianExit}-candle high or stop.",
+                    trendLabel, rsi, bbLow, bbUp, info.ContextAdx, atr);
+        }
+
+        // ---------------------------------------------------------- SQUEEZE BREAKOUT MODULE (sideways market)
+        if (_cfg.EnableSqueezeBreakout && info.Regime == MarketRegime.Ranging &&
+            last >= _cfg.SqueezeLookback + BbPeriod && IsSqueeze(s, last) && s.V[last] > _cfg.SqueezeVolumeMultiple * Mean(s.V, last, 20))
+        {
+            int n = _cfg.SqueezeEntryChannel;
+            double hh = double.MinValue, ll = double.MaxValue;
+            for (int i = last - n; i < last; i++)
+            {
+                if (s.H[i] > hh) hh = s.H[i];
+                if (s.L[i] < ll) ll = s.L[i];
+            }
+
+            if (price > hh)
+                return Build(sym, "BUY", price, price - _cfg.SqueezeStopAtr * atr, null, ModuleSqueeze, 65m,
+                    $"SQUEEZE BUY: sideways market (context ADX {info.ContextAdx:F1}), volatility squeezed, price broke above the {n}-candle high on {s.V[last] / Mean(s.V, last, 20):F1}x normal volume. Exit on {_cfg.DonchianExit}-candle low or stop.",
+                    trendLabel, rsi, bbLow, bbUp, info.ContextAdx, atr);
+
+            if (price < ll)
+                return Build(sym, "SELL", price, price + _cfg.SqueezeStopAtr * atr, null, ModuleSqueeze, 65m,
+                    $"SQUEEZE SELL: sideways market (context ADX {info.ContextAdx:F1}), volatility squeezed, price broke below the {n}-candle low on {s.V[last] / Mean(s.V, last, 20):F1}x normal volume. Exit on {_cfg.DonchianExit}-candle high or stop.",
                     trendLabel, rsi, bbLow, bbUp, info.ContextAdx, atr);
         }
 
@@ -178,10 +242,15 @@ public sealed class RegimeSignalGenerator
                     trendLabel, rsi, bbLow, bbUp, info.ContextAdx, atr);
         }
 
+        if (ma200Note != null)
+            return Hold(sym, price, ma200Note, trendLabel, rsi, bbLow, bbUp, info.ContextAdx);
+
         string why = info.Regime switch
         {
             MarketRegime.Trending => "HOLD: trending market, no breakout in the trend direction.",
-            MarketRegime.Ranging => "HOLD: sideways market, price not at a band extreme.",
+            MarketRegime.Ranging => _cfg.EnableSqueezeBreakout
+                ? "HOLD: sideways market. Waiting for a quiet squeeze to break out on strong volume."
+                : "HOLD: sideways market, price not at a band extreme.",
             _ => "HOLD: market type unclear (context ADX between the two thresholds)."
         };
         return Hold(sym, price, why, trendLabel, rsi, bbLow, bbUp, info.ContextAdx);
@@ -194,7 +263,7 @@ public sealed class RegimeSignalGenerator
     /// </summary>
     public bool ShouldExit(string direction, string module, IReadOnlyList<Candle>? candles)
     {
-        if (module != ModuleTrend) return false;
+        if (module != ModuleTrend && module != ModuleSqueeze) return false;
         if (!TryBuild(candles, out var s)) return false;
 
         int last = s.C.Length - 1;
@@ -224,6 +293,7 @@ public sealed class RegimeSignalGenerator
         public double[] H = Array.Empty<double>();
         public double[] L = Array.Empty<double>();
         public double[] C = Array.Empty<double>();
+        public double[] V = Array.Empty<double>();
     }
 
     private static bool TryBuild(IReadOnlyList<Candle>? candles, out Series s)
@@ -236,6 +306,7 @@ public sealed class RegimeSignalGenerator
         var h = new double[WindowSize];
         var l = new double[WindowSize];
         var c = new double[WindowSize];
+        var v = new double[WindowSize];
 
         for (int i = 0; i < WindowSize; i++)
         {
@@ -244,10 +315,11 @@ public sealed class RegimeSignalGenerator
             if (!double.IsFinite(k.Open) || !double.IsFinite(k.High) || !double.IsFinite(k.Low) || !double.IsFinite(k.Close)) return false;
             if (k.Open <= 0 || k.High <= 0 || k.Low <= 0 || k.Close <= 0) return false;
             if (k.High < k.Low) return false;
-            o[i] = k.Open; h[i] = k.High; l[i] = k.Low; c[i] = k.Close;
+            if (!double.IsFinite(k.Volume) || k.Volume < 0) return false;
+            o[i] = k.Open; h[i] = k.High; l[i] = k.Low; c[i] = k.Close; v[i] = k.Volume;
         }
 
-        s = new Series { O = o, H = h, L = l, C = c };
+        s = new Series { O = o, H = h, L = l, C = c, V = v };
         return true;
     }
 
@@ -339,6 +411,13 @@ public sealed class RegimeSignalGenerator
 
     // ------------------------------------------------------------------ indicator math (Wilder smoothing)
 
+    private static double Mean(double[] x, int index, int period)
+    {
+        double sum = 0;
+        for (int i = index - period + 1; i <= index; i++) sum += x[i];
+        return sum / period;
+    }
+
     private static double[] Rma(double[] x, int period)
     {
         var r = new double[x.Length];
@@ -425,6 +504,28 @@ public sealed class RegimeSignalGenerator
             else r[i] = 100.0 - 100.0 / (1.0 + ag[i] / al[i]);
         }
         return r;
+    }
+
+    /// <summary>True when the Bollinger width at the last candle is within the lowest SqueezePercentile percent of the last SqueezeLookback widths.</summary>
+    private bool IsSqueeze(Series s, int last)
+    {
+        int lookback = _cfg.SqueezeLookback;
+        var widths = new double[lookback];
+        for (int k = 0; k < lookback; k++)
+        {
+            int idx = last - lookback + 1 + k;
+            Bollinger(s.C, idx, out double mid, out double up, out double low);
+            widths[k] = mid > 0 ? (up - low) / mid : double.NaN;
+        }
+        double current = widths[lookback - 1];
+        if (!double.IsFinite(current)) return false;
+
+        var sorted = widths.Where(double.IsFinite).OrderBy(x => x).ToArray();
+        if (sorted.Length < 2) return false;
+        double pos = (sorted.Length - 1) * Math.Clamp(_cfg.SqueezePercentile, 0.0, 100.0) / 100.0;
+        int lo = (int)Math.Floor(pos), hi = (int)Math.Ceiling(pos);
+        double threshold = sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
+        return current <= threshold;
     }
 
     private static void Bollinger(double[] c, int index, out double mid, out double upper, out double lower)

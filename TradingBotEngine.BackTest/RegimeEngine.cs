@@ -22,6 +22,8 @@ public static class RegimeEngine
         public double Qty;
         public int BarsHeld;
         public DateTime EntryTime;
+        public double InitialQty, InitialRisk, Realized;
+        public bool PartialDone;
     }
 
     public static BacktestResult Run(
@@ -58,6 +60,7 @@ public static class RegimeEngine
             double fees = (pos.Entry * pos.Qty * feePct) + (fill * pos.Qty * feePct);
             double net = gross - fees;
             equity += net;
+            double totalNet = net + pos.Realized; // includes profit already taken by a partial exit
 
             result.TradeList.Add(new TradeRecord
             {
@@ -66,7 +69,7 @@ public static class RegimeEngine
                 Direction = pos.IsLong ? "BUY" : "SELL",
                 EntryPrice = pos.Entry,
                 ExitPrice = fill,
-                PnL = net,
+                PnL = totalNet,
                 ExitReason = reason,
                 Module = pos.Module
             });
@@ -75,6 +78,31 @@ public static class RegimeEngine
             if (equity > peak) peak = equity;
             double dd = peak > 0 ? (peak - equity) / peak : 0;
             if (dd > maxDd) maxDd = dd;
+        }
+
+        // "Steady" version: close part of the position at +PartialTakeProfitR, then (optionally) move the stop to breakeven.
+        void TryPartial(Candle c)
+        {
+            if (pos == null || pos.PartialDone || !cfg.PartialTakeProfitR.HasValue) return;
+            double tgt = pos.IsLong ? pos.Entry + cfg.PartialTakeProfitR.Value * pos.InitialRisk
+                                    : pos.Entry - cfg.PartialTakeProfitR.Value * pos.InitialRisk;
+            bool hit = pos.IsLong ? c.High >= tgt : c.Low <= tgt;
+            if (!hit) return;
+
+            double raw = pos.IsLong ? Math.Max(c.Open, tgt) : Math.Min(c.Open, tgt);
+            double fill = pos.IsLong ? raw * (1 - slippagePct) : raw * (1 + slippagePct);
+            double qtyPart = pos.InitialQty * Math.Clamp(cfg.PartialFraction, 0.0, 1.0);
+            if (qtyPart <= 0 || qtyPart >= pos.Qty) return; // never closes the whole position here
+
+            double gross = pos.IsLong ? (fill - pos.Entry) * qtyPart : (pos.Entry - fill) * qtyPart;
+            double fees = pos.Entry * qtyPart * feePct + fill * qtyPart * feePct;
+            double net = gross - fees;
+            equity += net;
+            pos.Realized += net;
+            pos.Qty -= qtyPart;
+            pos.PartialDone = true;
+            if (cfg.BreakevenAfterPartial) pos.Stop = pos.Entry;
+            if (equity > peak) peak = equity;
         }
 
         for (int i = 0; i < n; i++)
@@ -115,6 +143,8 @@ public static class RegimeEngine
                             Stop = stop,
                             Target = pendingEntry.TakeProfit.HasValue ? (double)pendingEntry.TakeProfit.Value : null,
                             Qty = qty,
+                            InitialQty = qty,
+                            InitialRisk = dist,
                             BarsHeld = 0,
                             EntryTime = c.Timestamp
                         };
@@ -136,6 +166,7 @@ public static class RegimeEngine
                     if (c.High >= pos.Stop) { Close(Math.Max(c.Open, pos.Stop), "SL", c.Timestamp); exitedThisBar = true; }
                     else if (pos.Target.HasValue && c.Low <= pos.Target.Value) { Close(Math.Min(c.Open, pos.Target.Value), "TP", c.Timestamp); exitedThisBar = true; }
                 }
+                if (!exitedThisBar) TryPartial(c);
             }
 
             // 4. decisions at this candle's close (executed at the next open)

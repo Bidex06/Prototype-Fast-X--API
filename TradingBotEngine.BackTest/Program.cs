@@ -19,9 +19,19 @@ var allTrades = new List<(string Symbol, string Tf, string Setting, string Mode,
 
 var simulationStartDate = DateTime.UtcNow.AddDays(-options.Days);
 
-if (options.Settings.Any(x => x.Equals("portfolio", StringComparison.OrdinalIgnoreCase)))
+if (options.Settings.Any(x => x.Equals("portfolio", StringComparison.OrdinalIgnoreCase) || x.Equals("portfolio-plain", StringComparison.OrdinalIgnoreCase) || x.Equals("portfolio-nofilter", StringComparison.OrdinalIgnoreCase) || x.Equals("portfolio-steady", StringComparison.OrdinalIgnoreCase)))
 {
-    await PortfolioRunner.RunAsync(options, simulationStartDate);
+    // "portfolio"          = the recommended hybrid (trend breakout with MA200 direction filter + squeeze breakout)
+    // "portfolio-nofilter" = the same without the MA200 filter (earlier version)
+    // "portfolio-plain"    = trend breakout only
+    bool plainOnly = options.Settings.Any(x => x.Equals("portfolio-plain", StringComparison.OrdinalIgnoreCase));
+    bool noFilter = options.Settings.Any(x => x.Equals("portfolio-nofilter", StringComparison.OrdinalIgnoreCase));
+    bool steady = options.Settings.Any(x => x.Equals("portfolio-steady", StringComparison.OrdinalIgnoreCase));
+    var portfolioConfig = plainOnly ? new RegimeConfig { EnableSqueezeBreakout = false, RequireMa200Side = false }
+                        : noFilter ? new RegimeConfig { RequireMa200Side = false }
+                        : steady ? new RegimeConfig { PartialTakeProfitR = 1.0 }
+                        : new RegimeConfig();
+    await PortfolioRunner.RunAsync(options, simulationStartDate, portfolioConfig);
     return;
 }
 
@@ -156,13 +166,28 @@ Console.WriteLine("Done.");
 static bool IsRegimeSetting(string setting) =>
     setting.Equals("regime", StringComparison.OrdinalIgnoreCase) ||
     setting.Equals("regime-gated", StringComparison.OrdinalIgnoreCase) ||
-    setting.Equals("regime-switch", StringComparison.OrdinalIgnoreCase);
+    setting.Equals("regime-switch", StringComparison.OrdinalIgnoreCase) ||
+    setting.Equals("hybrid", StringComparison.OrdinalIgnoreCase) ||
+    setting.Equals("hybrid-ma200", StringComparison.OrdinalIgnoreCase) ||
+    setting.Equals("hybrid-nofilter", StringComparison.OrdinalIgnoreCase) ||
+    setting.Equals("hybrid-steady", StringComparison.OrdinalIgnoreCase);
 
 static RegimeConfig RegimeConfigFor(string setting)
 {
+    // "hybrid" (alias "hybrid-ma200") = the recommended strategy: trend breakout (only in the direction of the 200-candle average)
+    // + squeeze breakout in sideways markets. This is the default RegimeConfig.
+    if (setting.Equals("hybrid", StringComparison.OrdinalIgnoreCase) || setting.Equals("hybrid-ma200", StringComparison.OrdinalIgnoreCase))
+        return new RegimeConfig();
+    // "hybrid-steady" = the recommended hybrid plus: close a third of the position at +1R and move the stop to breakeven (about 49% win rate).
+    if (setting.Equals("hybrid-steady", StringComparison.OrdinalIgnoreCase))
+        return new RegimeConfig { PartialTakeProfitR = 1.0 };
+    // "hybrid-nofilter" = the same without the MA200 rule (earlier version, for comparison)
+    if (setting.Equals("hybrid-nofilter", StringComparison.OrdinalIgnoreCase))
+        return new RegimeConfig { RequireMa200Side = false };
     if (setting.Equals("regime-gated", StringComparison.OrdinalIgnoreCase))
-        return new RegimeConfig { GateTrendByRegime = true, EnableMeanReversion = false };
+        return new RegimeConfig { GateTrendByRegime = true, EnableMeanReversion = false, EnableSqueezeBreakout = false, RequireMa200Side = false };
     if (setting.Equals("regime-switch", StringComparison.OrdinalIgnoreCase))
-        return new RegimeConfig { GateTrendByRegime = true, EnableMeanReversion = true };
-    return new RegimeConfig();
+        return new RegimeConfig { GateTrendByRegime = true, EnableMeanReversion = true, EnableSqueezeBreakout = false, RequireMa200Side = false };
+    // "regime" = plain trend breakout only
+    return new RegimeConfig { EnableSqueezeBreakout = false, RequireMa200Side = false };
 }

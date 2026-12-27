@@ -50,6 +50,8 @@ public static class PortfolioEngine
         public double? Target;
         public int BarsHeld, EntryIndex;
         public DateTime EntryTime;
+        public double InitialQty, InitialRisk, Realized;
+        public bool PartialDone;
     }
 
     private sealed class Series
@@ -94,6 +96,7 @@ public static class PortfolioEngine
             double fees = p.Entry * p.Qty * o.FeePct + fill * p.Qty * o.FeePct;
             double net = gross - fees;
             equity += net;
+            double totalNet = net + p.Realized; // includes profit already taken by a partial exit
             result.Trades.Add(new PortfolioTrade
             {
                 Symbol = p.Symbol,
@@ -101,10 +104,35 @@ public static class PortfolioEngine
                 Trade = new TradeRecord
                 {
                     EntryTime = p.EntryTime, ExitTime = time, Direction = p.IsLong ? "BUY" : "SELL",
-                    EntryPrice = p.Entry, ExitPrice = fill, PnL = net, ExitReason = reason, Module = p.Module
+                    EntryPrice = p.Entry, ExitPrice = fill, PnL = totalNet, ExitReason = reason, Module = p.Module
                 }
             });
             open.Remove(p.Symbol);
+        }
+
+        // "Steady" version: close part of the position at +PartialTakeProfitR, then (optionally) move the stop to breakeven.
+        void TryPartial(Pos p, Candle c)
+        {
+            var cfg = o.Config;
+            if (p.PartialDone || !cfg.PartialTakeProfitR.HasValue) return;
+            double tgt = p.IsLong ? p.Entry + cfg.PartialTakeProfitR.Value * p.InitialRisk
+                                  : p.Entry - cfg.PartialTakeProfitR.Value * p.InitialRisk;
+            bool hit = p.IsLong ? c.High >= tgt : c.Low <= tgt;
+            if (!hit) return;
+
+            double raw = p.IsLong ? Math.Max(c.Open, tgt) : Math.Min(c.Open, tgt);
+            double fill = p.IsLong ? raw * (1 - o.SlippagePct) : raw * (1 + o.SlippagePct);
+            double qtyPart = p.InitialQty * Math.Clamp(cfg.PartialFraction, 0.0, 1.0);
+            if (qtyPart <= 0 || qtyPart >= p.Qty) return; // never closes the whole position here
+
+            double gross = p.IsLong ? (fill - p.Entry) * qtyPart : (p.Entry - fill) * qtyPart;
+            double fees = p.Entry * qtyPart * o.FeePct + fill * qtyPart * o.FeePct;
+            double net = gross - fees;
+            equity += net;
+            p.Realized += net;
+            p.Qty -= qtyPart;
+            p.PartialDone = true;
+            if (cfg.BreakevenAfterPartial) p.Stop = p.Entry;
         }
 
         foreach (var ev in events)
@@ -128,7 +156,7 @@ public static class PortfolioEngine
                     if (c.High >= pos.Stop) { CloseAt(pos, Math.Max(c.Open, pos.Stop), "SL", c.Timestamp); exited = true; }
                     else if (pos.Target.HasValue && c.Low <= pos.Target.Value) { CloseAt(pos, Math.Min(c.Open, pos.Target.Value), "TP", c.Timestamp); exited = true; }
                 }
-                if (!exited) pos.LastClose = c.Close;
+                if (!exited) { TryPartial(pos, c); pos.LastClose = c.Close; }
             }
 
             // 2. decisions at this candle's close; they execute at the next candle's open (= right now in time)
@@ -171,7 +199,7 @@ public static class PortfolioEngine
                             {
                                 Symbol = sr.Symbol, Tf = sr.Tf, Module = sig.Pattern ?? "", IsLong = isBuy,
                                 Entry = entry, Stop = stop, Target = sig.TakeProfit.HasValue ? (double)sig.TakeProfit.Value : null,
-                                Qty = qty, LastClose = entry, RiskFrac = wantedRisk * scale, NotionalFrac = allowed,
+                                Qty = qty, InitialQty = qty, InitialRisk = dist, LastClose = entry, RiskFrac = wantedRisk * scale, NotionalFrac = allowed,
                                 BarsHeld = 0, EntryIndex = ev.I + 1, EntryTime = next.Timestamp
                             };
                         }
@@ -204,9 +232,13 @@ public static class PortfolioEngine
 /// <summary>CLI front-end for --settings portfolio.</summary>
 public static class PortfolioRunner
 {
-    public static async Task RunAsync(CliOptions opt, DateTime simulationStartDate)
+    public static async Task RunAsync(CliOptions opt, DateTime simulationStartDate, RegimeConfig? strategyConfig = null)
     {
         Console.WriteLine("=== PORTFOLIO MODE (all coins and timeframes share one account) ===");
+        Console.WriteLine(strategyConfig != null && strategyConfig.PartialTakeProfitR.HasValue ? "Strategy: hybrid STEADY (takes part of the profit early, then breakeven stop)"
+            : strategyConfig != null && !strategyConfig.EnableSqueezeBreakout ? "Strategy: trend breakout only"
+            : strategyConfig != null && !strategyConfig.RequireMa200Side ? "Strategy: hybrid (trend breakout + squeeze breakout), no MA200 filter"
+            : "Strategy: hybrid (trend breakout with MA200 direction filter + squeeze breakout)");
         var data = new Dictionary<string, Dictionary<string, List<Candle>>>(StringComparer.OrdinalIgnoreCase);
         int minWindow = RegimeSignalGenerator.WindowSize + 50;
 
@@ -240,7 +272,8 @@ public static class PortfolioRunner
             SlippagePct = opt.Slippage / 100.0,
             LongOnly = longOnly,
             StartDate = simulationStartDate,
-            Limits = new PortfolioLimits { MaxOpenPositions = opt.MaxOpen, MaxTotalRiskFraction = opt.MaxTotalRisk / 100.0 }
+            Limits = new PortfolioLimits { MaxOpenPositions = opt.MaxOpen, MaxTotalRiskFraction = opt.MaxTotalRisk / 100.0 },
+            Config = strategyConfig ?? new RegimeConfig()
         };
 
         var r = PortfolioEngine.Run(data, po);

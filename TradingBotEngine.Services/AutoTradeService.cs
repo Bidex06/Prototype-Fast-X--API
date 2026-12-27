@@ -276,15 +276,23 @@ public sealed class AutoTradeService : BackgroundService
         // =====================================================================
         // FEATURE #2: MULTI-TIMEFRAME ANALYSIS
         // =====================================================================
-        _logger.LogInformation("Fetching HTF bias for {Symbol}...", symbol);
-        
-        var htf15m = await GetCandlesWithRetryAsync(marketData, broker.BrokerName, symbol, "15m", bot.UseFutures, broker.IsTestnet, cancellationToken);
-        var htf1h = await GetCandlesWithRetryAsync(marketData, broker.BrokerName, symbol, "1h", bot.UseFutures, broker.IsTestnet, cancellationToken);
+        var isTrend = TrendRules.IsTrendStrategy(bot.Strategy);
+        var isSteady = TrendRules.IsSteadyStrategy(bot.Strategy);
+        var bias15m = "Neutral";
+        var bias1h = "Neutral";
 
-        var bias15m = CalculateMacroBias(htf15m);
-        var bias1h = CalculateMacroBias(htf1h);
+        if (!isTrend)
+        {
+            _logger.LogInformation("Fetching HTF bias for {Symbol}...", symbol);
 
-        _logger.LogInformation("HTF Bias for {Symbol}: 15m={Bias15m}, 1h={Bias1h}", symbol, bias15m, bias1h);
+            var htf15m = await GetCandlesWithRetryAsync(marketData, broker.BrokerName, symbol, "15m", bot.UseFutures, broker.IsTestnet, cancellationToken);
+            var htf1h = await GetCandlesWithRetryAsync(marketData, broker.BrokerName, symbol, "1h", bot.UseFutures, broker.IsTestnet, cancellationToken);
+
+            bias15m = CalculateMacroBias(htf15m);
+            bias1h = CalculateMacroBias(htf1h);
+
+            _logger.LogInformation("HTF Bias for {Symbol}: 15m={Bias15m}, 1h={Bias1h}", symbol, bias15m, bias1h);
+        }
 
         // =====================================================================
         // PRIMARY TIMEFRAME
@@ -292,18 +300,26 @@ public sealed class AutoTradeService : BackgroundService
         _logger.LogInformation("P1.6D fetching {CandleLimit} candles for bot {BotId}, {Symbol}.", CandleLimit, bot.Id, symbol);
 
         var candles = await GetCandlesWithRetryAsync(
-            marketData, broker.BrokerName, symbol, bot.Timeframe, bot.UseFutures, broker.IsTestnet, cancellationToken);
+            marketData, broker.BrokerName, symbol, bot.Timeframe, bot.UseFutures, broker.IsTestnet, cancellationToken,
+            isTrend ? TrendRules.CandleLimit : CandleLimit);
 
         _logger.LogInformation("P1.6D market data returned {CandleCount} candles for bot {BotId}, {Symbol}.", candles.Count, bot.Id, symbol);
+
+        // Hybrid4HSteady: every cycle (not only at a candle close) check whether an open trade has reached +1R.
+        if (isSteady && candles.Count > 0)
+        {
+            await TryApplySteadyPartialAsync(bot, broker, symbol, candles, brokerService, db, cancellationToken);
+        }
 
         var closedCandles = candles
             .Where(c => IsCandleClosed(c.Timestamp, bot.Timeframe))
             .OrderBy(c => c.Timestamp)
             .ToList();
 
-        if (closedCandles.Count < 200)
+        var minimumCandles = isTrend ? RegimeSignalGenerator.WindowSize : 200;
+        if (closedCandles.Count < minimumCandles)
         {
-            _logger.LogDebug("Bot {BotId} skipped {Symbol}: only {CandleCount} closed candles are available; 200 are required.", bot.Id, symbol, closedCandles.Count);
+            _logger.LogDebug("Bot {BotId} skipped {Symbol}: only {CandleCount} closed candles are available; {Required} are required.", bot.Id, symbol, closedCandles.Count, minimumCandles);
             return;
         }
 
@@ -321,11 +337,17 @@ public sealed class AutoTradeService : BackgroundService
             }
         }
 
+        if (isTrend)
+        {
+            var trendExitHandled = await TryApplyTrendExitAsync(bot, broker, symbol, closedCandles, brokerService, db, processKey, latestClosedCandle.Timestamp, cancellationToken);
+            if (trendExitHandled) return;
+        }
+
         _logger.LogInformation("P1.6D calculating indicators for bot {BotId}, {Symbol}.", bot.Id, symbol);
 
         var indicatorInput = closedCandles;
         cancellationToken.ThrowIfCancellationRequested();
-        var indicators = await indicatorCalculator.CalculateIndicators(indicatorInput);
+        var indicators = isTrend ? new Dictionary<string, object>() : await indicatorCalculator.CalculateIndicators(indicatorInput);
         cancellationToken.ThrowIfCancellationRequested();
 
         _logger.LogInformation("P1.6D generating signal for bot {BotId}, {Symbol}.", bot.Id, symbol);
@@ -334,12 +356,14 @@ public sealed class AutoTradeService : BackgroundService
         // FEATURE #1 & #2: STRATEGY & MACRO BIAS INTEGRATION
         // =====================================================================
         cancellationToken.ThrowIfCancellationRequested();
-        var signal = await signalGenerator.GenerateSignal(
-            symbol,
-            indicatorInput,
-            indicators,
-            bias15m,
-            bias1h);
+        var signal = isTrend
+            ? new RegimeSignalGenerator().Generate(symbol, indicatorInput)
+            : await signalGenerator.GenerateSignal(
+                symbol,
+                indicatorInput,
+                indicators,
+                bias15m,
+                bias1h);
         cancellationToken.ThrowIfCancellationRequested();
 
         await _realtime.PublishSignalAsync(bot.UserId, signal, cancellationToken);
@@ -355,9 +379,25 @@ public sealed class AutoTradeService : BackgroundService
             return;
         }
 
-        var (resolvedStopLoss, resolvedTakeProfit) = ResolveProtectionLevels(bot, signal);
+        decimal? resolvedStopLoss;
+        decimal? resolvedTakeProfit;
+        bool signalIsExecutable;
+        if (isTrend)
+        {
+            // Hybrid bots: Auto = the strategy's own stop and no fixed target (tested). Manual lets the client type their own percentages.
+            signalIsExecutable = TrendRules.TryResolveLevels(
+                signal.Action, signal.Price, signal.StopLoss,
+                bot.StopLossMode.ToString(), bot.StopLossPercent,
+                isSteady ? "Auto" : bot.TakeProfitMode.ToString(), isSteady ? null : bot.TakeProfitPercent,
+                out resolvedStopLoss, out resolvedTakeProfit);
+        }
+        else
+        {
+            (resolvedStopLoss, resolvedTakeProfit) = ResolveProtectionLevels(bot, signal);
+            signalIsExecutable = IsValidExecutableSignal(signal, bot, resolvedStopLoss, resolvedTakeProfit);
+        }
 
-        if (!IsValidExecutableSignal(signal, bot, resolvedStopLoss, resolvedTakeProfit))
+        if (!signalIsExecutable)
         {
             await WriteAuditAsync(db, bot.UserId, "AutoTradeSignalBlocked",
                 $"Bot {bot.Id} generated an invalid executable {signal.Action} signal for {symbol}. " +
@@ -519,7 +559,8 @@ public sealed class AutoTradeService : BackgroundService
         string timeframe,
         bool useFutures,
         bool isTestnet,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        int limit = CandleLimit)
     {
         Exception? lastException = null;
 
@@ -530,7 +571,7 @@ public sealed class AutoTradeService : BackgroundService
                 using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 timeoutCts.CancelAfter(MarketDataTimeout);
 
-                return await marketData.GetCandlesAsync(brokerName, symbol, timeframe, useFutures, CandleLimit, isTestnet).WaitAsync(timeoutCts.Token);
+                return await marketData.GetCandlesAsync(brokerName, symbol, timeframe, useFutures, limit, isTestnet).WaitAsync(timeoutCts.Token);
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
@@ -564,6 +605,110 @@ public sealed class AutoTradeService : BackgroundService
         }
 
         return false;
+    }
+
+    private readonly Dictionary<int, DateTime> _steadyRetryAt = new();
+    private readonly object _steadyRetryLock = new();
+
+    /// <summary>
+    /// Hybrid4HSteady: once price has moved +1R (1R = the distance from entry to the stop) in the trade's favour, close a third of the position
+    /// and move the stop of the rest to breakeven. Runs every cycle; the broker call is safe to repeat and this method waits 5 minutes between tries.
+    /// </summary>
+    private async Task TryApplySteadyPartialAsync(
+        TradingBot bot,
+        BrokerConnection broker,
+        string symbol,
+        IReadOnlyList<Candle> candles,
+        BrokerService brokerService,
+        ApplicationDbContext db,
+        CancellationToken cancellationToken)
+    {
+        var openTrade = await db.Trades
+            .Where(t => t.UserId == bot.UserId && t.Symbol == symbol && t.BrokerName == broker.BrokerName &&
+                        t.BotId == bot.Id && t.Status == "Open")
+            .OrderByDescending(t => t.EntryTime)
+            .FirstOrDefaultAsync(cancellationToken);
+
+        if (openTrade == null || candles.Count == 0) return;
+
+        var state = SteadyRules.Parse(openTrade.Notes);
+        if (state.PartialDone && state.StopMoved) return;
+        if (!openTrade.StopLoss.HasValue || openTrade.EntryPrice <= 0m) return;
+
+        var isLong = !string.Equals(openTrade.Direction, "SELL", StringComparison.OrdinalIgnoreCase);
+
+        if (!state.PartialDone)
+        {
+            var target = SteadyRules.TargetPrice(isLong, openTrade.EntryPrice, openTrade.StopLoss.Value, SteadyRules.PartialR);
+            // Only look at candles from the one the trade opened in (snap the entry time back to that candle's start).
+            var duration = GetTimeframeDuration(bot.Timeframe);
+            var since = duration > TimeSpan.Zero
+                ? new DateTime(openTrade.EntryTime.Ticks - (openTrade.EntryTime.Ticks % duration.Ticks), openTrade.EntryTime.Kind)
+                : openTrade.EntryTime;
+            var touched = candles.Any(c => c.Timestamp >= since && SteadyRules.TargetTouched(isLong, target, (decimal)c.High, (decimal)c.Low));
+            if (!touched) return;
+        }
+
+        lock (_steadyRetryLock)
+        {
+            if (_steadyRetryAt.TryGetValue(openTrade.Id, out var notBefore) && DateTime.UtcNow < notBefore) return;
+            _steadyRetryAt[openTrade.Id] = DateTime.UtcNow.AddMinutes(5);
+        }
+
+        var lastPrice = (decimal)candles[^1].Close;
+        var result = await brokerService.PartialCloseAndMoveStopAsync(bot.UserId, openTrade.Id, broker, SteadyRules.PartialFraction, lastPrice);
+
+        await WriteAuditAsync(db, bot.UserId,
+            result.Success ? "AutoTradeSteadyPartial" : "AutoTradeSteadyPartialFailed",
+            result.Success
+                ? $"Bot {bot.Id}: Steady partial exit and breakeven stop done for {symbol} trade {openTrade.Id}."
+                : $"Bot {bot.Id}: Steady partial exit for {symbol} trade {openTrade.Id} did not finish: {result.Error}. It will be retried.",
+            cancellationToken);
+    }
+
+    /// <summary>
+    /// Trend4H exit rule: when price closes beyond the opposite 20-candle extreme, close this bot's open trade.
+    /// The exchange stop stays in place the whole time. Returns true when this candle needs no further work.
+    /// </summary>
+    private async Task<bool> TryApplyTrendExitAsync(
+        TradingBot bot,
+        BrokerConnection broker,
+        string symbol,
+        IReadOnlyList<Candle> closedCandles,
+        BrokerService brokerService,
+        ApplicationDbContext db,
+        string processKey,
+        DateTime candleTimestamp,
+        CancellationToken cancellationToken)
+    {
+        var openTrade = await db.Trades
+            .Where(t => t.UserId == bot.UserId && t.Symbol == symbol && t.BrokerName == broker.BrokerName &&
+                        t.BotId == bot.Id && t.Status == "Open")
+            .OrderByDescending(t => t.EntryTime)
+            .FirstOrDefaultAsync(cancellationToken);
+
+        if (openTrade == null) return false;
+
+        var generator = new RegimeSignalGenerator();
+        if (!generator.ShouldExit(openTrade.Direction, RegimeSignalGenerator.ModuleTrend, closedCandles)) return false;
+
+        var closeResult = await brokerService.ClosePositionAsync(bot.UserId, openTrade.Id, broker, bot.UseFutures);
+
+        await WriteAuditAsync(db, bot.UserId,
+            closeResult.Success ? "AutoTradePositionClosing" : "AutoTradePositionCloseFailed",
+            closeResult.Success
+                ? $"Bot {bot.Id} is closing {symbol} trade {openTrade.Id}: price broke the {generator.Config.DonchianExit}-candle channel, so the trend is over. Exit order {closeResult.OrderId ?? "unknown"}."
+                : $"Bot {bot.Id} could not close {symbol} trade {openTrade.Id} on a trend exit: {closeResult.Error}",
+            cancellationToken);
+
+        if (closeResult.Success)
+        {
+            await ReconcileUserNowAsync(bot.UserId, cancellationToken);
+            MarkCandleProcessed(processKey, candleTimestamp);
+        }
+
+        // On a failed close the candle is NOT marked as processed, so the next one-minute cycle tries again.
+        return true;
     }
 
     private void MarkCandleProcessed(string processKey, DateTime candleTimestamp)
@@ -958,16 +1103,12 @@ public sealed class AutoTradeService : BackgroundService
         if (!bot.User.IsActive) return BotEligibilityResult.Blocked("user account is inactive");
         if (!bot.User.IsAutoTradeEnabled) return BotEligibilityResult.Blocked("user-level auto-trading is disabled");
         if (!bot.AutoTradeEnabled) return BotEligibilityResult.Blocked("bot-level auto-trading is disabled");
+        if (TrendRules.IsTrendStrategy(bot.Strategy) && !TrendRules.IsAllowedTimeframe(bot.Timeframe))
+            return BotEligibilityResult.Blocked("the Hybrid4H strategy only runs on the 4h timeframe");
 
-        var subscription = bot.User.Subscription;
-
-        var isPrivileged =
-            bot.User.Role.Equals("Admin", StringComparison.OrdinalIgnoreCase) ||
-            bot.User.Role.Equals("GroupMember", StringComparison.OrdinalIgnoreCase);
-
-        if (!isPrivileged &&
-            (subscription == null || !subscription.IsActive || subscription.EndDate <= DateTime.UtcNow))
-            return BotEligibilityResult.Blocked("subscription is inactive or expired");
+       var subscription = bot.User.Subscription;
+if (bot.User.Role != "Admin" && (subscription == null || !subscription.IsActive || subscription.EndDate <= DateTime.UtcNow)) 
+    return BotEligibilityResult.Blocked("subscription is inactive or expired");
 
         var riskSetting = bot.User.RiskSetting;
         if (riskSetting == null) return BotEligibilityResult.Blocked("risk settings are not configured");
@@ -980,6 +1121,15 @@ public sealed class AutoTradeService : BackgroundService
         if (!broker.IsActive) return BotEligibilityResult.Blocked("assigned broker connection is inactive");
         if (!broker.IsConnected) return BotEligibilityResult.Blocked("assigned broker connection is not connected");
         if (!IsSupportedBroker(broker.BrokerName)) return BotEligibilityResult.Blocked($"unsupported broker '{broker.BrokerName}'");
+        if (TrendRules.IsSteadyStrategy(bot.Strategy))
+        {
+            if (!bot.UseFutures)
+                return BotEligibilityResult.Blocked("the Hybrid4HSteady strategy needs the Futures market (it closes part of the position with reduce-only orders)");
+            if (!broker.IsTestnet && !SteadyRules.AllowLive)
+                return BotEligibilityResult.Blocked("the Hybrid4HSteady strategy is switched off for live accounts. Test it on a demo account first, then set TRADING_ALLOW_STEADY_LIVE=true on the server");
+        }
+        if (TrendRules.IsTrendStrategy(bot.Strategy) && !bot.UseFutures && broker.BrokerName.Equals("Binance", StringComparison.OrdinalIgnoreCase))
+            return BotEligibilityResult.Blocked("the Hybrid4H strategy is not supported on Binance spot yet (spot protection needs both a stop-loss and a take-profit). Use futures or Bybit");
         if (!broker.IsTestnet && !broker.IsLiveTradingEnabled) return BotEligibilityResult.Blocked("live trading is not explicitly enabled for the assigned broker connection");
         if (!broker.IsTestnet && !BrokerService.AllowLiveTrading) return BotEligibilityResult.Blocked("live trading is switched off on the server (Trading:AllowLive)");
 
@@ -1005,4 +1155,4 @@ public sealed class AutoTradeService : BackgroundService
         public static BotEligibilityResult Allowed(IReadOnlyList<string> symbols) => new(true, string.Empty, symbols);
         public static BotEligibilityResult Blocked(string reason) => new(false, reason, Array.Empty<string>());
     }
-}     
+} 
