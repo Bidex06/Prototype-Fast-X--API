@@ -1106,9 +1106,8 @@ public sealed class AutoTradeService : BackgroundService
         if (TrendRules.IsTrendStrategy(bot.Strategy) && !TrendRules.IsAllowedTimeframe(bot.Timeframe))
             return BotEligibilityResult.Blocked("the Hybrid4H strategy only runs on the 4h timeframe");
 
-       var subscription = bot.User.Subscription;
-if (bot.User.Role != "Admin" && (subscription == null || !subscription.IsActive || subscription.EndDate <= DateTime.UtcNow)) 
-    return BotEligibilityResult.Blocked("subscription is inactive or expired");
+        if (!SubscriptionGuard.HasActiveSubscription(bot.User))
+            return BotEligibilityResult.Blocked("subscription is inactive or expired");
 
         var riskSetting = bot.User.RiskSetting;
         if (riskSetting == null) return BotEligibilityResult.Blocked("risk settings are not configured");
@@ -1155,4 +1154,4 @@ if (bot.User.Role != "Admin" && (subscription == null || !subscription.IsActive 
         public static BotEligibilityResult Allowed(IReadOnlyList<string> symbols) => new(true, string.Empty, symbols);
         public static BotEligibilityResult Blocked(string reason) => new(false, reason, Array.Empty<string>());
     }
-} 
+}       

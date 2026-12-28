@@ -474,6 +474,8 @@ namespace TradingBotEngine.Services
                                     a.Asset == currency)
                                 ?.WalletBalance ?? 0;
                         }
+
+                        Console.Error.WriteLine($"[Balance] user={userId} {connection.BrokerName} futures demo={connection.IsTestnet}: {result.Error}");
                     }
                     else
                     {
@@ -489,6 +491,8 @@ namespace TradingBotEngine.Services
                                     a.Asset == currency)
                                 ?.Available ?? 0;
                         }
+
+                        Console.Error.WriteLine($"[Balance] user={userId} {connection.BrokerName} spot demo={connection.IsTestnet}: {result.Error}");
                     }
                 }
 
@@ -512,10 +516,15 @@ namespace TradingBotEngine.Services
                         if (coin != null)
                             return coin.WalletBalance; 
                     }
+                    else
+                    {
+                        Console.Error.WriteLine($"[Balance] user={userId} {connection.BrokerName} unified demo={connection.IsTestnet}: {result.Error}");
+                    }
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                Console.Error.WriteLine($"[Balance] user={userId} {connection.BrokerName} futures={useFutures} demo={connection.IsTestnet}: {ex.Message}");
             }
 
             return 0;
@@ -569,6 +578,10 @@ namespace TradingBotEngine.Services
             {
                 futuresUsdt = await GetBalanceAsync(userId, "USDT", true, futuresConn.Id);
             }
+
+            // Bybit's Unified wallet is shared by spot and futures, so count it only once.
+            if (spotConn?.BrokerName == "Bybit" && futuresConn?.BrokerName == "Bybit")
+                futuresUsdt = 0m;
 
             var spotTotalUsd = spotUsdt + spotUsdc;
             var totalUsd = spotTotalUsd + futuresUsdt;
@@ -4524,4 +4537,4 @@ namespace TradingBotEngine.Services
                 Error = error
             };
     }
-}      
+}   
