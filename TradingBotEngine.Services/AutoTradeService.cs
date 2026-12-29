@@ -462,6 +462,18 @@ public sealed class AutoTradeService : BackgroundService
             return;
         }
 
+        // Never open a trade on an old signal (after a restart, or when a bot has just been started).
+        var duration = GetTimeframeDuration(bot.Timeframe);
+        var signalAge = DateTime.UtcNow - (latestClosedCandle.Timestamp + duration);
+        var maxAge = TimeSpan.FromMinutes(Math.Clamp(duration.TotalMinutes / 4, 5, 15));
+
+        if (signalAge > maxAge)
+        {
+            _logger.LogInformation("Skipped stale signal for bot {BotId}, {Symbol}: candle closed {Age} ago.", bot.Id, symbol, signalAge);
+            MarkCandleProcessed(processKey, latestClosedCandle.Timestamp);
+            return;
+        }
+
         var idempotencyKey = BuildIdempotencyKey(bot.Id, symbol, bot.Timeframe, latestClosedCandle.Timestamp);
 
         await WriteAuditAsync(db, bot.UserId, "AutoTradeExecutionAttempt",
@@ -1154,4 +1166,4 @@ public sealed class AutoTradeService : BackgroundService
         public static BotEligibilityResult Allowed(IReadOnlyList<string> symbols) => new(true, string.Empty, symbols);
         public static BotEligibilityResult Blocked(string reason) => new(false, reason, Array.Empty<string>());
     }
-}       
+} 

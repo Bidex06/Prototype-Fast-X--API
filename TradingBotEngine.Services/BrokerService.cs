@@ -443,7 +443,38 @@ namespace TradingBotEngine.Services
             }
         }
 
-        public virtual async Task<decimal> GetBalanceAsync(
+        private async Task<decimal?> TryGetFuturesUnrealizedPnlAsync(BrokerConnection connection)
+    {
+        try
+        {
+            var client = CreateClient(connection);
+
+            if (client is BinanceRestClient binance)
+            {
+                var result = await binance.UsdFuturesApi.Account.GetPositionInformationAsync();
+                if (result.Success && result.Data != null)
+                    return result.Data.Sum(p => p.UnrealizedPnl);
+
+                Console.Error.WriteLine($"[Risk] Binance positions failed: {result.Error}");
+            }
+            else if (client is BybitRestClient bybit)
+            {
+                var result = await bybit.V5Api.Trading.GetPositionsAsync(Bybit.Net.Enums.Category.Linear, settleAsset: "USDT");
+                if (result.Success && result.Data != null)
+                    return result.Data.List.Sum(p => p.UnrealizedPnl ?? 0m);
+
+                Console.Error.WriteLine($"[Risk] Bybit positions failed: {result.Error}");
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[Risk] Could not read futures positions: {ex.Message}");
+        }
+
+        return null;
+    }
+
+    public virtual async Task<decimal> GetBalanceAsync(
             int userId,
             string currency = "USDT",
             bool useFutures = false,
@@ -841,7 +872,8 @@ namespace TradingBotEngine.Services
                      t.Status == "New" ||
                      t.Status == "PartiallyFilled" ||
                      t.Status == "Filled" ||
-                     t.Status == "PendingReconciliation"));
+                     t.Status == "PendingReconciliation" ||
+                     t.Status == "ProtectionPending"));
 
             if (openTradeCount >= riskSetting.MaxOpenTrades)
             {
@@ -942,6 +974,18 @@ namespace TradingBotEngine.Services
 
             dailyRealizedLoss = Math.Abs(dailyRealizedLoss);
 
+            // Open futures losses come from the exchange. Block the order if they can't be read.
+            var unrealizedPnL = 0m;
+            if (useFutures)
+            {
+                var openPnl = await TryGetFuturesUnrealizedPnlAsync(connection);
+                if (openPnl == null)
+                    return BrokerOrderResult.Fail("Could not read open positions from the exchange. Order blocked for safety.");
+
+                unrealizedPnL = openPnl.Value;
+                dailyRealizedLoss += Math.Max(0m, -unrealizedPnL);
+            }
+
             var dailyLossLimitAmount =
                 equityBalance * (riskSetting.DailyLossLimit / 100m);
 
@@ -952,7 +996,7 @@ namespace TradingBotEngine.Services
                     UserId = userId,
                     Action = "RiskBlocked_DailyLossLimit",
                     Details =
-                        $"Order blocked because today's realized loss " +
+                        $"Order blocked because today's loss including open positions " +
                         $"({dailyRealizedLoss:F2} USDT) has reached or exceeded " +
                         $"the daily loss limit ({dailyLossLimitAmount:F2} USDT, " +
                         $"{riskSetting.DailyLossLimit:F2}%).",
@@ -986,16 +1030,7 @@ namespace TradingBotEngine.Services
 
             var currentEquity = equityBalance;
 
-            if (useFutures)
-            {
-                var unrealizedPnL = await _context.Positions
-                    .Where(p =>
-                        p.UserId == userId &&
-                        p.Status == "Open")
-                    .SumAsync(p => (decimal?)p.UnrealizedPnL) ?? 0m;
-
-                currentEquity += unrealizedPnL;
-            }
+            currentEquity += unrealizedPnL;
 
             if (currentEquity <= 0m)
             {
@@ -4537,4 +4572,4 @@ namespace TradingBotEngine.Services
                 Error = error
             };
     }
-}   
+}      

@@ -565,7 +565,9 @@ public async Task<IActionResult> GetBalance(
 
     [HttpGet("trade-history")]
     public async Task<IActionResult> GetTradeHistory(
-        [FromQuery] int limit = 100)
+        [FromQuery] int limit = 100,
+        [FromQuery] int offset = 0,
+        [FromQuery] int? botId = null)
     {
         if (!TryGetUserId(out var userId))
             return Unauthorized(new { message = "Invalid user identity." });
@@ -574,8 +576,10 @@ public async Task<IActionResult> GetBalance(
 
         var trades = await _context.Trades
             .AsNoTracking()
-            .Where(t => t.UserId == userId)
+            .Where(t => t.UserId == userId && (botId == null || t.BotId == botId))
             .OrderByDescending(t => t.EntryTime)
+            .ThenByDescending(t => t.Id)
+            .Skip(Math.Max(offset, 0))
             .Take(limit)
             .Select(t => new TradeResponseDto
             {
