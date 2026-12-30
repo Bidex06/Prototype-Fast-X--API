@@ -13,6 +13,9 @@ public sealed class BalanceResponseDto
     public decimal SpotTotalUsd { get; set; }
     public decimal FuturesUsdt { get; set; }
     public decimal TotalUsd { get; set; }
+    public bool SharedWallet { get; set; }
+    public decimal? AccountEquity { get; set; }
+    public string? BalanceError { get; set; }
 }    
 
 public sealed class SignalResponseDto

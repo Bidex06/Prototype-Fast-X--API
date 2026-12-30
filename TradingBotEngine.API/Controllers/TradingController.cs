@@ -78,7 +78,10 @@ public async Task<IActionResult> GetBalance(
         SpotUsdc = portfolio.SpotUsdc,
         SpotTotalUsd = portfolio.SpotTotalUsd,
         FuturesUsdt = portfolio.FuturesUsdt,
-        TotalUsd = portfolio.TotalUsd
+        TotalUsd = portfolio.TotalUsd,
+        SharedWallet = portfolio.SharedWallet,
+        AccountEquity = portfolio.AccountEquity,
+        BalanceError = portfolio.BalanceError
     });
 }
     [HttpGet("signal")]

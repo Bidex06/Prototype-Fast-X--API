@@ -36,7 +36,7 @@ namespace TradingBotEngine.Services
         // Everyone whose email is on this list gets Role = "GroupMember" (free forever).
         private bool IsGroupMemberEmail(string email)
         {
-            var configured = _configuration["Group:Emails"];
+            var configured = _configuration["Group:Emails"] ?? _configuration["Group_Emails"];
             if (string.IsNullOrWhiteSpace(configured))
                 return false;
 
@@ -145,6 +145,10 @@ namespace TradingBotEngine.Services
 
             if (!user.IsActive)
                 return Failure("Account is deactivated");
+
+            // Emails added to the group list after registration take effect here.
+            if (user.Role == "User" && IsGroupMemberEmail(email))
+                user.Role = "GroupMember";
 
             await EnsureSubscriptionStateAsync(user.Subscription);
 

@@ -275,6 +275,9 @@ public sealed class BotController : ControllerBase
         if (enabledSymbols.Any(s => !s.Exchange.Equals(bot.BrokerConnection.BrokerName, StringComparison.OrdinalIgnoreCase)))
             return BadRequest(new { message = "All bot symbols must belong to the selected broker exchange." });
 
+        // Pressing Start is the user's consent to auto-trade, so switch the account flag on too.
+        user.IsAutoTradeEnabled = true;
+
         bot.IsRunning = true;
         bot.UpdatedAt = DateTime.UtcNow;
         bot.LastStartedAt = DateTime.UtcNow;

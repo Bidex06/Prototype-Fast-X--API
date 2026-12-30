@@ -276,6 +276,30 @@ app.UseRateLimiter();
 app.MapControllers();
 app.MapHub<TradingHub>("/tradingHub");
 
+// Give the GroupMember role to already-registered users on the group list.
+using (var scope = app.Services.CreateScope())
+{
+    var configured = app.Configuration["Group:Emails"] ?? app.Configuration["Group_Emails"] ?? "";
+    var emails = configured
+        .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+        .Select(e => e.ToLowerInvariant())
+        .ToList();
+
+    if (emails.Count > 0)
+    {
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        var members = await db.Users
+            .Where(u => u.Role == "User" && emails.Contains(u.Email.ToLower()))
+            .ToListAsync();
+
+        foreach (var member in members)
+            member.Role = "GroupMember";
+
+        await db.SaveChangesAsync();
+        app.Logger.LogInformation("Group list: {Listed} emails, {Upgraded} users upgraded.", emails.Count, members.Count);
+    }
+}
+
 app.Run();
 
 public partial class Program { }

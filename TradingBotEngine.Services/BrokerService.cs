@@ -474,6 +474,27 @@ namespace TradingBotEngine.Services
         return null;
     }
 
+    private async Task<decimal?> TryGetBybitEquityAsync(BrokerConnection connection)
+    {
+        try
+        {
+            if (CreateClient(connection) is BybitRestClient bybit)
+            {
+                var result = await bybit.V5Api.Account.GetBalancesAsync(Bybit.Net.Enums.AccountType.Unified);
+                if (result.Success && result.Data != null)
+                    return result.Data.List.FirstOrDefault()?.TotalEquity;
+
+                Console.Error.WriteLine($"[Balance] Bybit equity failed: {result.Error}");
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[Balance] Bybit equity failed: {ex.Message}");
+        }
+
+        return null;
+    }
+
     public virtual async Task<decimal> GetBalanceAsync(
             int userId,
             string currency = "USDT",
@@ -568,7 +589,10 @@ namespace TradingBotEngine.Services
             decimal FuturesUsdt,
             decimal TotalUsd,
             int? SpotConnectionId,
-            int? FuturesConnectionId);
+            int? FuturesConnectionId,
+            bool SharedWallet,
+            decimal? AccountEquity,
+            string? BalanceError);
 
         public async Task<PortfolioBalanceSnapshot> GetPortfolioBalanceAsync(
             int userId,
@@ -611,11 +635,17 @@ namespace TradingBotEngine.Services
             }
 
             // Bybit's Unified wallet is shared by spot and futures, so count it only once.
-            if (spotConn?.BrokerName == "Bybit" && futuresConn?.BrokerName == "Bybit")
+            var sharedWallet = spotConn?.BrokerName == "Bybit" && futuresConn?.BrokerName == "Bybit";
+            if (sharedWallet)
                 futuresUsdt = 0m;
 
             var spotTotalUsd = spotUsdt + spotUsdc;
-            var totalUsd = spotTotalUsd + futuresUsdt;
+
+            // Bybit's total equity includes every coin, matching what the Bybit app shows.
+            var accountEquity = spotConn?.BrokerName == "Bybit"
+                ? await TryGetBybitEquityAsync(spotConn)
+                : null;
+            var totalUsd = (accountEquity ?? spotTotalUsd) + futuresUsdt;
 
             return new PortfolioBalanceSnapshot(
                 spotUsdt,
@@ -624,7 +654,12 @@ namespace TradingBotEngine.Services
                 futuresUsdt,
                 totalUsd,
                 spotConn?.Id,
-                futuresConn?.Id);
+                futuresConn?.Id,
+                sharedWallet,
+                accountEquity,
+                spotConn?.BrokerName == "Bybit" && accountEquity == null
+                    ? "Could not read your Bybit balance. Disconnect and reconnect with a new Demo API key."
+                    : null);
         }
 
         public async Task<BrokerOrderResult> PlaceOrderAsync(
